@@ -44,15 +44,19 @@ A fast, minimal photo viewer for Windows. Built with Rust and egui.
 - Registered as OpenWith for all photo and RAW formats
 - Never hijacks your default apps
 
-## Speed (2.3.1)
+## Speed & fixes (2.3.2)
 
 - Rotate/flip/enhance bake straight from the master into the screen texture in one blocked pass — a 26MP rotate+enhance went from ~980ms to ~270ms, the enhance toggle from ~190ms to ~105ms.
 - The enhance histogram reads the photo's own bytes instead of building a 78MB RGB copy first; Ctrl+S encodes the master slice directly to JPEG.
 - The in-session pixel cache is capped at 3 photos, so browsing a folder no longer grows memory ~78MB per opened RAW.
+- Camera photos stored sideways (EXIF orientation) now open upright — the tag is read from the file itself and applied once in the decoder, for masters, thumbnails and saves alike.
+- The colour picker reads the pixel actually under the cursor (it inverts the rotate/flip transform instead of sampling the unrotated master).
+- A failed worker-pool build degrades to the global pool instead of panicking the session.
+- Stale-cache cleanup now removes the freshness stamp together with the cached PNG.
 
 ## Install
 
-Download `picoSun2-setup-2.3.1.exe` from the [latest release](https://github.com/Nim4a/picoSun2/releases/latest).
+Download `picoSun2-setup-2.3.2.exe` from the [latest release](https://github.com/Nim4a/picoSun2/releases/latest).
 
 Or grab the portable `picosun2.exe` directly.
 
@@ -130,15 +134,19 @@ MIT
 - به‌عنوان OpenWith برای همهٔ فرمت‌های عکس و RAW ثبت می‌شود
 - هرگز برنامهٔ پیش‌فرض شما را عوض نمی‌کند
 
-## سرعت (۲.۳.۱)
+## سرعت و رفع اشکال (۲.۳.۲)
 
 - چرخش/آینه/enhance مستقیم از مستر در یک پاس بلوکی داخل تکسچر صفحه بیک میشود — چرخش+enhance روی ۲۶ مگاپیکسل از ~۹۸۰ms به ~۲۷۰ms و کلید enhance از ~۱۹۰ms به ~۱۰۵ms رسید.
 - هیستوگرام enhance بایتهای خود عکس را میخواند، نه یک کپی ۷۸ مگابایتی RGB؛ Ctrl+S هم برشِ مستر را مستقیم JPEG میکند.
 - کش پیکسل سشن روی ۳ عکس کپ شد، پس گشتن در فولدر دیگر ~۷۸MB به ازای هر RAW بازشده حافظه نمیخورد.
+- عکسهای دوربین که کج ذخیره شدهاند (جهت EXIF) حالا سرراست باز میشوند — تگ از خود فایل خوانده میشود و یکبار در دیکودر اعمال میشود؛ برای مستر، تامبنیل و ذخیره یکسان.
+- قطرهچکان رنگ پیکسلی را میخواند که واقعاً زیر کرسر است (تبدیل چرخش/آینه را وارون میکند، به‌جای نمونهبرداری از مستر نچرخیده).
+- اگر ساخت پول ورکرها fail شود، برنامه به پول سراسری برمیگردد به‌جای اینکه کل سشن panic کند.
+- پاکسازی کش قدیمی حالا مُهر تازگی را همراه PNG کش پاک میکند.
 
 ### نصب
 
-`picoSun2-setup-2.3.1.exe` را از [آخرین ریلیز](https://github.com/Nim4a/picoSun2/releases/latest) دانلود کنید.
+`picoSun2-setup-2.3.2.exe` را از [آخرین ریلیز](https://github.com/Nim4a/picoSun2/releases/latest) دانلود کنید.
 
 یا مستقیماً `picosun2.exe` قابل‌حمل را بردارید.
 

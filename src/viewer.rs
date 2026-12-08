@@ -343,11 +343,19 @@ impl App {
         // the visible window in ~2s while the master keeps its own pool.
         static TILE_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
         let pool = TILE_POOL.get_or_init(|| {
-            rayon::ThreadPoolBuilder::new()
+            match rayon::ThreadPoolBuilder::new()
                 .num_threads(std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 8))
                 .thread_name(|i| format!("p2-tile-{i}"))
                 .build()
-                .expect("tile pool")
+            {
+                Ok(p) => p,
+                // ponytail: a fan-out build failure degrades to the global pool;
+                // a once-poisoned OnceLock would strand every tile forever.
+                Err(e) => {
+                    eprintln!("tile pool build failed ({e}); global pool fallback");
+                    rayon::ThreadPoolBuilder::new().build().unwrap_or_else(|_| panic!("global pool"))
+                }
+            }
         });
         pool.spawn(move || {
             // read_thumb already returns the 147px preview (and caches it)
@@ -485,11 +493,17 @@ fn spawn_master(
 ) {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     let pool = POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
+        match rayon::ThreadPoolBuilder::new()
             .num_threads(rayon::current_num_threads().max(2))
             .thread_name(|i| format!("p2-master-{i}"))
             .build()
-            .expect("master pool")
+        {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("master pool build failed ({e}); global pool fallback");
+                rayon::ThreadPoolBuilder::new().build().unwrap_or_else(|_| panic!("global pool"))
+            }
+        }
     });
     pool.spawn(move || {
         match read_image(&path).map(Arc::new) {
@@ -605,6 +619,7 @@ fn read_image(path: &Path) -> Result<DynamicImage, String> {
         }
         // stale: the source changed since caching — drop and re-decode
         let _ = std::fs::remove_file(cache_sidecar(path));
+        let _ = std::fs::remove_file(cache_meta_sidecar(path));
     }
     if is_raw(path) {
         return read_raw(path, true);
@@ -665,12 +680,106 @@ fn read_thumb(path: &Path) -> Result<DynamicImage, String> {
     Ok(thumb)
 }
 
+/// EXIF orientation (0x0112) from the file's own APP1: 1x1 JPEGs carry no
+/// pixel-side orientation, and the `image` crate does not rotate them. A
+/// camera frame stored sideways (orientation 6/8) otherwise opens tilted.
+/// The sensor output never carries this stamp — RAW files do, and rawler
+/// applies its own crop; this is a read-only hint for JPEG and TIFF masters.
+fn exif_orientation(path: &Path) -> u16 {
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return 1,
+    };
+    use std::io::{Read, Seek, SeekFrom};
+    let mut head = [0u8; 2];
+    if f.read_exact(&mut head).is_err() || &head != b"\xff\xd8" {
+        return 1;
+    }
+    loop {
+        let mut m = [0u8; 2];
+        if f.read_exact(&mut m).is_err() || m[0] != 0xFF {
+            return 1;
+        }
+        let mut len = [0u8; 2];
+        if f.read_exact(&mut len).is_err() {
+            return 1;
+        }
+        let seglen = u16::from_be_bytes(len) as u64;
+        if seglen < 2 {
+            return 1;
+        }
+        if m[1] == 0xE1 {
+            let mut seg = vec![0u8; (seglen - 2) as usize];
+            if f.read_exact(&mut seg).is_err() {
+                return 1;
+            }
+            if seg.starts_with(b"Exif\0\0") {
+                let t = &seg[6..];
+                if t.len() < 8 {
+                    return 1;
+                }
+                let le = &t[0..4] == b"II*\0";
+                let rd = |b: &[u8], off: usize| -> u16 {
+                    let v = [b[off], b[off + 1]];
+                    if le { u16::from_le_bytes(v) } else { u16::from_be_bytes(v) }
+                };
+                let rd32 = |b: &[u8], off: usize| -> u32 {
+                    let v = [b[off], b[off + 1], b[off + 2], b[off + 3]];
+                    if le { u32::from_le_bytes(v) } else { u32::from_be_bytes(v) }
+                };
+                if rd32(t, 4) as usize >= t.len() {
+                    return 1;
+                }
+                let off = rd32(t, 4) as usize;
+                if off + 2 > t.len() {
+                    return 1;
+                }
+                let n = rd(t, off) as usize;
+                for i in 0..n {
+                    let eo = off + 2 + i * 12;
+                    if eo + 12 > t.len() {
+                        break;
+                    }
+                    if rd(t, eo) == 0x0112 && rd(t, eo + 2) == 3 && rd32(t, eo + 4) >= 1 {
+                        let v = rd(t, eo + 8);
+                        if (1..=8).contains(&v) {
+                            return v;
+                        }
+                    }
+                }
+                return 1;
+            }
+        }
+        if f.seek(SeekFrom::Current((seglen - 2) as i64)).is_err() {
+            return 1;
+        }
+        // SOS starts the scan data; EXIF must have been seen by now
+        if m[1] == 0xDA {
+            return 1;
+        }
+    }
+}
+
 fn decode_regular(path: &Path) -> Result<DynamicImage, String> {
-    image::ImageReader::open(path)
+    let img = image::ImageReader::open(path)
         .and_then(|r| r.with_guessed_format())
         .map_err(|e| e.to_string())?
         .decode()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // fix sideways-stored camera frames: apply the EXIF orientation once,
+    // here in the decoder, so thumbs, masters, save and rotation bounds
+    // all see the same upright pixels (see exif_orientation).
+    let (rot, flip) = match exif_orientation(path) {
+        2 => (0, true),
+        3 => (2, false),
+        4 => (2, true),
+        5 => (3, true),
+        6 => (1, false),
+        7 => (1, true),
+        8 => (3, false),
+        _ => (0, false),
+    };
+    Ok(apply_xform(&img, rot, flip))
 }
 
 /// RAW (ARW/CR2/NEF/…): rawloader reads the sensor data; the camera's own
@@ -1219,6 +1328,29 @@ fn save_target(path: &Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
+/// Map a display-space point (u,v in 0..1 over the ROTATED/FLIPPED texture)
+/// back to master pixel coordinates. This is the exact inverse of the
+/// bake_color gather: the display pixel (dx,dy) first undoes the flip
+/// (xf = flipped ? dw-1-dx : dx), then the rotation formulas apply:
+///   rot0: (xf, dy)          rot1: (dy, sh-1-xf)
+///   rot2: (sw-1-xf, sh-1-dy) rot3: (sw-1-dy, xf)
+/// Coordinates are clamped to the master, so a click on the letterbox edge
+/// can never index out of range.
+fn display_to_src(u: f32, v: f32, rot: u8, flipped: bool, sw: u32, sh: u32) -> (u32, u32) {
+    let (sw, sh) = (sw as i64, sh as i64);
+    let (dw, dh) = if rot.is_multiple_of(2) { (sw, sh) } else { (sh, sw) };
+    let dx = ((u.clamp(0.0, 1.0) * dw as f32) as i64).min(dw - 1).max(0);
+    let dy = ((v.clamp(0.0, 1.0) * dh as f32) as i64).min(dh - 1).max(0);
+    let xf = if flipped { dw - 1 - dx } else { dx };
+    let (sx, sy) = match rot & 3 {
+        1 => (dy, sh - 1 - xf),
+        2 => (sw - 1 - xf, sh - 1 - dy),
+        3 => (sw - 1 - dy, xf),
+        _ => (xf, dy),
+    };
+    (sx.clamp(0, sw - 1) as u32, sy.clamp(0, sh - 1) as u32)
+}
+
 impl App {
     /// Any edit in flight that the on-screen pixels carry (rotate/flip/enhance).
     fn edits(&self) -> bool {
@@ -1370,14 +1502,16 @@ impl App {
 
     /// Read one pixel of the current master (u,v in 0..1 view space).
     fn pixel_at(&self, _id: egui::TextureId, u: f32, v: f32) -> Option<[u8; 3]> {
-        let path = self.decoding.clone()?;
+        // the on-screen photo is `current`; `decoding` is the in-flight
+        // master (None once it lands), so keying off it made the picker go
+        // blind right after a photo arrived.
+        let path = self.current()?.to_path_buf();
         let cache = pixel_cache().lock().ok()?;
         let img = cache.get(&path)?;
         // read the RGB source directly — `to_rgba8()` here allocated a 71MB
         // buffer to look at ONE pixel.
         let (w, h) = (img.width(), img.height());
-        let x = ((w as f32 * u) as u32).min(w - 1);
-        let y = ((h as f32 * v) as u32).min(h - 1);
+        let (x, y) = display_to_src(u, v, self.rot, self.flipped, w, h);
         let p = match img.as_ref() {
             DynamicImage::ImageRgb8(rgb) => rgb.get_pixel(x, y).0,
             DynamicImage::ImageRgba8(rgba) => {
@@ -2550,6 +2684,40 @@ mod decode_tests {
 mod zoom_tests {
     use super::*;
 
+    /// display_to_src must invert bake_color's gather exactly: for every
+    /// display pixel under every rot/flip, asking for its centre (u,v)
+    /// must return the master pixel bake_color copied from. Guards the
+    /// colour picker against reading the mirrored/opposite corner.
+    #[test]
+    fn display_to_src_inverts_bake_color() {
+        let (sw, sh) = (7u32, 5u32);
+        // bake_color's gather (rot/flip only, no enhance): read from src.
+        for rot in 0..4u8 {
+            for flipped in [false, true] {
+                let (dw, dh) = if rot % 2 == 1 { (sh, sw) } else { (sw, sh) };
+                for dy in 0..dh {
+                    for dx in 0..dw {
+                        let xf = if flipped { dw - 1 - dx } else { dx };
+                        let want = match rot & 3 {
+                            1 => (dy as u32, sh - 1 - xf),
+                            2 => (sw - 1 - xf, sh - 1 - dy),
+                            3 => (sw - 1 - dy, xf),
+                            _ => (xf, dy),
+                        };
+                        let u = (dx as f32 + 0.5) / dw as f32;
+                        let v = (dy as f32 + 0.5) / dh as f32;
+                        assert_eq!(
+                            display_to_src(u, v, rot, flipped, sw, sh),
+                            want,
+                            "rot={rot} flip={flipped} disp=({dx},{dy})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+
     const VIEW: (f32, f32) = (1000.0, 700.0);
     const IMG: (f32, f32) = (4000.0, 3000.0);
 
@@ -2663,8 +2831,101 @@ mod zoom_tests {
 }
 
 #[cfg(test)]
-mod raw_tests {
+mod exif_tests {
     use super::*;
+
+    /// Smallest little-endian JPEG carrying one EXIF orientation entry,
+    /// built byte-by-byte so the test needs no external fixture.
+    fn jpeg_with_orientation(orient: u16) -> Vec<u8> {
+        let mut v: Vec<u8> = vec![0xFF, 0xD8]; // SOI
+        let mut app1: Vec<u8> = Vec::new();
+        app1.extend_from_slice(b"Exif\0\0II*\0");
+        app1.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at 8
+        app1.extend_from_slice(&1u16.to_le_bytes()); // one entry
+        app1.extend_from_slice(&0x0112u16.to_le_bytes()); // tag
+        app1.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        app1.extend_from_slice(&1u32.to_le_bytes()); // count
+        app1.extend_from_slice(&orient.to_le_bytes());
+        app1.extend_from_slice(&[0, 0]); // SHORT value pads to 4 bytes
+        app1.extend_from_slice(&0u32.to_le_bytes()); // next IFD = none
+        let len = (app1.len() + 2) as u16;
+        v.extend_from_slice(&[0xFF, 0xE1]);
+        v.extend_from_slice(&len.to_be_bytes());
+        v.extend_from_slice(&app1);
+        v.extend_from_slice(&[0xFF, 0xDA]); // SOS: scan follows
+        v
+    }
+
+    #[test]
+    fn exif_orientation_reads_every_value() {
+        let dir = std::env::temp_dir().join("p2_exif_test");
+        let _ = std::fs::create_dir_all(&dir);
+        for o in 1..=8u16 {
+            let f = dir.join(format!("o{o}.jpg"));
+            std::fs::write(&f, jpeg_with_orientation(o)).unwrap();
+            assert_eq!(exif_orientation(&f), o, "value {o}");
+        }
+        // big-endian ("MM") header must read too: rebuild with MM mark
+        let mut bytes = jpeg_with_orientation(6);
+        bytes[11] = b'M';
+        bytes[12] = b'M';
+        // MM is big-endian: every field must be BE too, so rebuild fully
+        let mut mm: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let mut app1: Vec<u8> = b"Exif\0\0MM\0*".to_vec();
+        app1.extend_from_slice(&8u32.to_be_bytes());
+        app1.extend_from_slice(&1u16.to_be_bytes());
+        app1.extend_from_slice(&0x0112u16.to_be_bytes());
+        app1.extend_from_slice(&3u16.to_be_bytes());
+        app1.extend_from_slice(&1u32.to_be_bytes());
+        app1.extend_from_slice(&6u16.to_be_bytes());
+        app1.extend_from_slice(&[0, 0]);
+        app1.extend_from_slice(&0u32.to_be_bytes());
+        let len = (app1.len() + 2) as u16;
+        mm.extend_from_slice(&len.to_be_bytes());
+        mm.extend_from_slice(&app1);
+        mm.extend_from_slice(&[0xFF, 0xDA]);
+        let mm_f = dir.join("mm6.jpg");
+        std::fs::write(&mm_f, &mm).unwrap();
+        let _ = &bytes;
+        assert_eq!(exif_orientation(&mm_f), 6, "big-endian");
+        // missing files never panic — default upright
+        assert_eq!(exif_orientation(Path::new("nope.jpg")), 1);
+    }
+
+    /// decode_regular must rotate the stored pixels so a sideways camera
+    /// frame (orientation 6) opens upright: a 4x2 landscape frame stored
+    /// with tag 6 must come back 2x4 portrait.
+    #[test]
+    fn decode_regular_applies_exif_orientation() {
+        let dir = std::env::temp_dir().join("p2_exif_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("landscape.jpg");
+        let mut img = image::RgbImage::new(4, 2);
+        for y in 0..2 {
+            for x in 0..4 {
+                img.put_pixel(x, y, image::Rgb([
+                    (x * 60) as u8,
+                    (y * 120) as u8,
+                    ((x + y) * 30) as u8,
+                ]));
+            }
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, image::ImageFormat::Jpeg)
+            .unwrap();
+        let mut bytes = buf.into_inner();
+        let app1 = jpeg_with_orientation(6);
+        // splice the whole APP1 segment right after SOI, before JFIF APP0
+        bytes.splice(2..2, app1[2..app1.len() - 2].to_vec());
+        std::fs::write(&src, &bytes).unwrap();
+        let out = decode_regular(&src).expect("decode");
+        assert_eq!((out.width(), out.height()), (2, 4), "6 rotates to portrait");
+    }
+}
+
+
+mod raw_tests {
 
     /// A real Sony ARW (raw.pixls.us, ILCE-7RM5): decodes, sane dimensions,
     /// and the white balance/levels produce a roughly neutral photo — a
