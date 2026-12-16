@@ -44,7 +44,12 @@ A fast, minimal photo viewer for Windows. Built with Rust and egui.
 - Registered as OpenWith for all photo and RAW formats
 - Never hijacks your default apps
 
-## Speed & fixes (2.3.2)
+## Speed & fixes (2.3.3)
+
+- Neighbour prefetch: once a photo lands, its ±1 neighbours decode in the background, so paging the wheel is a texture upload instead of a decode.
+- Enhance LUT cached per photo: rotating with enhance on no longer rescans the histogram on every keypress (5.2k×3.5k rotate+enhance: 123–185ms; the second enhance toggle 100ms).
+- The master decode fills the filmstrip preview too — the tile queue no longer decodes the same frame twice on first view.
+- A master that finishes after the wheel moved past it is kept in the texture cache (LRU-4) instead of being discarded — paging back is instant.
 
 - Rotate/flip/enhance bake straight from the master into the screen texture in one blocked pass — a 26MP rotate+enhance went from ~980ms to ~270ms, the enhance toggle from ~190ms to ~105ms.
 - The enhance histogram reads the photo's own bytes instead of building a 78MB RGB copy first; Ctrl+S encodes the master slice directly to JPEG.
@@ -56,7 +61,7 @@ A fast, minimal photo viewer for Windows. Built with Rust and egui.
 
 ## Install
 
-Download `picoSun2-setup-2.3.2.exe` from the [latest release](https://github.com/Nim4a/picoSun2/releases/latest).
+Download `picoSun2-setup-2.3.3.exe` from the [latest release](https://github.com/Nim4a/picoSun2/releases/latest).
 
 Or grab the portable `picosun2.exe` directly.
 
@@ -134,7 +139,12 @@ MIT
 - به‌عنوان OpenWith برای همهٔ فرمت‌های عکس و RAW ثبت می‌شود
 - هرگز برنامهٔ پیش‌فرض شما را عوض نمی‌کند
 
-## سرعت و رفع اشکال (۲.۳.۲)
+## سرعت و رفع اشکال (۲.۳.۳)
+
+- prefetch همسایه‌ها: وقتی عکسی می‌نشیند، دو همسایه‌اش در پس‌زمینه دیکود می‌شوند؛ پس پیمایش با چرخ ماوس آپلود تکسچر است نه دیکود.
+- کش LUT برای enhance هر عکس: چرخاندن با enhance روشن دیگر هیستوگرام را در هر کلید بازنمی‌خواند (چرخش+enhance روی ۵.۲k×۳.۵k: ۱۲۳–۱۸۵ms؛ سوئیچ دوبارهٔ enhance ۱۰۰ms).
+- دیکود مستر پیش‌نمایش فیلم‌استریپ را هم پر می‌کند — صف تایل‌ها همان فریم را در اولین بازدید دو بار دیکود نمی‌کند.
+- مستری که بعد از رفتن چرخ ماوس تمام شود، در کش تکسچر (LRU-4) می‌ماند به‌جای دور ریخته‌شدن — برگشت سریع است.
 
 - چرخش/آینه/enhance مستقیم از مستر در یک پاس بلوکی داخل تکسچر صفحه بیک میشود — چرخش+enhance روی ۲۶ مگاپیکسل از ~۹۸۰ms به ~۲۷۰ms و کلید enhance از ~۱۹۰ms به ~۱۰۵ms رسید.
 - هیستوگرام enhance بایتهای خود عکس را میخواند، نه یک کپی ۷۸ مگابایتی RGB؛ Ctrl+S هم برشِ مستر را مستقیم JPEG میکند.
@@ -146,7 +156,7 @@ MIT
 
 ### نصب
 
-`picoSun2-setup-2.3.2.exe` را از [آخرین ریلیز](https://github.com/Nim4a/picoSun2/releases/latest) دانلود کنید.
+`picoSun2-setup-2.3.3.exe` را از [آخرین ریلیز](https://github.com/Nim4a/picoSun2/releases/latest) دانلود کنید.
 
 یا مستقیماً `picosun2.exe` قابل‌حمل را بردارید.
 

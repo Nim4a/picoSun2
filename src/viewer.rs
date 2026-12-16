@@ -181,6 +181,7 @@ pub struct App {
     // loop re-spawned every in-flight tile every frame (60/s × 30 tiles),
     // flooding the tile pool so later tiles never decoded.
     queued_tiles: HashSet<PathBuf>,
+    prefetching: HashSet<PathBuf>, // neighbours decoding ahead of the wheel
     decoding: Option<PathBuf>,
     tile_rx: Receiver<(PathBuf, Result<Arc<DynamicImage>, String>)>,
     tile_tx: Sender<(PathBuf, Result<Arc<DynamicImage>, String>)>,
@@ -222,6 +223,7 @@ impl App {
             strip_hover: false,
             strip_on: true,
             queued_tiles: HashSet::new(),
+            prefetching: HashSet::new(),
             drag_accum: 0.0,
             menu_at: None,
             thumbs: HashMap::new(),
@@ -267,6 +269,7 @@ impl App {
         self.folder = files;
         self.index = self.folder.iter().position(|p| p == anchor).unwrap_or(0);
         self.queued_tiles.clear(); // new folder: in-flight queues are stale
+        self.prefetching.clear();
     }
 
     /// Explicit open (arg, double-click, drop): instant-first.
@@ -306,6 +309,7 @@ impl App {
             self.prev_tex = self.tex.take();
             self.tex = Some(h);
             self.fade = Some(Instant::now());
+            self.prefetch_neighbors();
             return;
         }
         self.decoding = Some(p.clone());
@@ -326,6 +330,30 @@ impl App {
             let _ = self.master_tex.remove(0); // dropping the handle evicts the texture
         }
         self.master_tex.push((p, h));
+    }
+
+    /// Warm the two neighbours' masters right after the current photo
+    /// lands, so paging with the wheel becomes a texture upload instead of
+    /// a decode. Bounded: one decode per neighbour, no disk-cache write,
+    /// and the pool's own threads (never the UI thread).
+    fn prefetch_neighbors(&mut self) {
+        for d in [1i32, -1] {
+            let i = self.index as i32 + d;
+            if i < 0 || i as usize >= self.folder.len() {
+                continue;
+            }
+            let p = self.folder[i as usize].clone();
+            if self.master_tex.iter().any(|(q, _)| q == &p) {
+                continue;
+            }
+            if self.decoding.as_deref() == Some(p.as_path()) {
+                continue;
+            }
+            if !self.prefetching.insert(p.clone()) {
+                continue;
+            }
+            spawn_prefetch(p, self.master_tx.clone());
+        }
     }
 
     /// Decode one small tile on the worker pool (never blocks the UI).
@@ -427,6 +455,7 @@ impl App {
             self.prev_tex = self.tex.take();
             self.tex = Some(h);
             self.fade = Some(Instant::now());
+            self.prefetch_neighbors();
             return;
         }
         self.decoding = Some(p.clone());
@@ -453,8 +482,16 @@ impl App {
             }
         }
         while let Ok((path, res)) = self.master_rx.try_recv() {
-            // stale master (user paged past it already) must not clobber
+            // stale (user paged past) or a neighbour prefetch: keep the
+            // finished decode in the texture cache — paging back is an
+            // upload, not a 4s RAW demosaic. Never clobbers the screen.
+            let _ = self.prefetching.remove(&path);
             if self.decoding.as_deref() != Some(path.as_path()) {
+                if let Ok(cimg) = res {
+                    let tex =
+                        ctx.load_texture(path.display().to_string(), cimg, Default::default());
+                    self.put_master(path, tex);
+                }
                 continue;
             }
             match res {
@@ -468,6 +505,7 @@ impl App {
                     self.tex = Some(tex);
                     self.fade = Some(Instant::now());
                     self.decoding = None;
+                    self.prefetch_neighbors();
                 }
                 Err(e) => {
                     self.error = Some(format!("{}: {}", path.display(), e));
@@ -491,6 +529,24 @@ fn spawn_master(
     path: PathBuf,
     tx: Sender<(PathBuf, Result<egui::ColorImage, String>)>,
 ) {
+    spawn_master_impl(path, tx, true);
+}
+
+/// Neighbour prefetch: same decode path, but it does not write the big PNG
+/// cache (the user may never land here) — only the tiny thumb.
+fn spawn_prefetch(
+    path: PathBuf,
+    tx: Sender<(PathBuf, Result<egui::ColorImage, String>)>,
+) {
+    spawn_master_impl(path, tx, false);
+}
+
+fn spawn_master_impl(
+    path: PathBuf,
+    tx: Sender<(PathBuf, Result<egui::ColorImage, String>)>,
+    save_cache: bool,
+) {
+    let t0 = std::time::Instant::now();
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     let pool = POOL.get_or_init(|| {
         match rayon::ThreadPoolBuilder::new()
@@ -508,6 +564,12 @@ fn spawn_master(
     pool.spawn(move || {
         match read_image(&path).map(Arc::new) {
             Ok(arc) => {
+                // the master is already decoded: fill the strip's preview from
+                // it, so the tile queue does not decode the same frame again
+                if !thumb_is_fresh(&path) {
+                    let thumb = arc.thumbnail((TILE * 3.0) as u32, (TILE * 3.0) as u32);
+                    save_thumb_cache(&path, &thumb);
+                }
                 let cimg = to_color_image(&arc);
                 // pixel cache first: Color Picker / Save are ready on arrival
                 pixel_cache_put(path.clone(), arc.clone());
@@ -515,8 +577,16 @@ fn spawn_master(
                 // The RAW demosaic is 4s for 26MP; this removes it on the
                 // second open. Cache write failure is ignored — the next
                 // load just costs the 4s again, never worse than now.
-                save_to_disk_cache(&path, &arc);
-                save_cache_meta(&path);
+                if save_cache {
+                    save_to_disk_cache(&path, &arc);
+                    save_cache_meta(&path);
+                } else {
+                    p2trace(&format!(
+                        "prefetch: {} {}ms",
+                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        t0.elapsed().as_millis()
+                    ));
+                }
                 let _ = tx.send((path, Ok(cimg)));
             }
             Err(e) => {
@@ -670,14 +740,20 @@ fn read_thumb(path: &Path) -> Result<DynamicImage, String> {
         decode_regular(path)?
     };
     let thumb = src.thumbnail((TILE * 3.0) as u32, (TILE * 3.0) as u32);
-    // write the preview (best effort — a failed write just means we
-    // decode again next time, never a wrong picture)
+    save_thumb_cache(path, &thumb);
+    Ok(thumb)
+}
+
+/// Best-effort write of a 147px preview: a failed write just costs a decode
+/// next launch, never a wrong picture. Shared by read_thumb and the master
+/// worker (which already holds the decoded frame, so the tile queue does not
+/// pay for the same 24MP decode a second time).
+fn save_thumb_cache(path: &Path, thumb: &DynamicImage) {
     let mut buf = std::io::Cursor::new(Vec::new());
     if thumb.write_to(&mut buf, image::ImageFormat::Png).is_ok() {
         let _ = std::fs::create_dir_all(cache_dir(path));
-        let _ = std::fs::write(&tp, buf.into_inner());
+        let _ = std::fs::write(cache_thumb(path), buf.into_inner());
     }
-    Ok(thumb)
 }
 
 /// EXIF orientation (0x0112) from the file's own APP1: 1x1 JPEGs carry no
@@ -1007,6 +1083,9 @@ fn pixel_cache_put(path: PathBuf, img: Arc<DynamicImage>) {
     }
     o.push(path.clone());
     c.insert(path.clone(), img);
+    if let Ok(mut l) = lut_cache().lock() {
+        l.retain(|(q, _)| q != &path);
+    }
     while o.len() > CAP {
         let old = o.remove(0);
         c.remove(&old);
@@ -1044,10 +1123,47 @@ fn apply_xform(img: &DynamicImage, rot: u8, flipped: bool) -> DynamicImage {
 /// screen only needs RGBA. Routing a rotate through image-crate rotate90 +
 /// apply_enhance + to_color_image copied the same 26MP picture three times per
 /// keypress (~250MB of traffic); this reads each source pixel once.
+#[cfg(test)]
 fn bake_color(img: &DynamicImage, rot: u8, flipped: bool, enh: bool) -> egui::ColorImage {
     let lut = if enh { Some(enhance_lut(img)) } else { None };
+    bake_color_lut(img, rot, flipped, lut.as_ref())
+}
+
+/// Per-path cache of the enhance LUT: rotating with enhance on used to
+/// re-scan the master's histogram on every keypress. The LUT depends only
+/// on the master pixels, so one entry per photo is enough; pixel_cache_put
+/// drops it whenever the master content is replaced (save).
+type LutEntry = (PathBuf, [u8; 768]);
+
+fn lut_cache() -> &'static Mutex<Vec<LutEntry>> {
+    static CELL: std::sync::OnceLock<Mutex<Vec<LutEntry>>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn enhance_lut_for(path: &Path, img: &DynamicImage) -> [u8; 768] {
+    if let Ok(c) = lut_cache().lock() {
+        if let Some((_, l)) = c.iter().find(|(p, _)| p == path) {
+            return *l;
+        }
+    }
+    let l = enhance_lut(img);
+    if let Ok(mut c) = lut_cache().lock() {
+        if c.len() >= 6 {
+            c.remove(0);
+        }
+        c.push((path.to_path_buf(), l));
+    }
+    l
+}
+
+fn bake_color_lut(
+    img: &DynamicImage,
+    rot: u8,
+    flipped: bool,
+    lut: Option<&[u8; 768]>,
+) -> egui::ColorImage {
     if rot.is_multiple_of(4) && !flipped {
-        return color_image_with_lut(img, lut.as_ref());
+        return color_image_with_lut(img, lut);
     }
     let Some(src) = (match img {
         DynamicImage::ImageRgb8(b) => Some(b.as_raw()),
@@ -1055,7 +1171,7 @@ fn bake_color(img: &DynamicImage, rot: u8, flipped: bool, enh: bool) -> egui::Co
     }) else {
         // 16-bit or exotic layout: correctness over speed
         let d = apply_xform(img, rot, flipped);
-        return color_image_with_lut(&d, lut.as_ref());
+        return color_image_with_lut(&d, lut);
     };
     let (swi, shi) = (img.width() as usize, img.height() as usize);
     let (dwi, dhi) = if rot % 2 == 1 { (shi, swi) } else { (swi, shi) };
@@ -1077,7 +1193,7 @@ fn bake_color(img: &DynamicImage, rot: u8, flipped: bool, enh: bool) -> egui::Co
                         _ => (dy * swi + x) * 3,
                     };
                     let (mut r, mut g, mut b) = (src[i], src[i + 1], src[i + 2]);
-                    if let Some(l) = &lut {
+                    if let Some(l) = lut {
                         r = l[r as usize];
                         g = l[256 + g as usize];
                         b = l[512 + b as usize];
@@ -1473,7 +1589,8 @@ impl App {
         // Display path: rot/flip/enhance in ONE pass into a ColorImage. Only
         // the save path pays for a full DynamicImage bake.
         let cimg = if self.edits() {
-            bake_color(&master, self.rot, self.flipped, self.enh)
+            let lut = self.enh.then(|| enhance_lut_for(&path, &master));
+            bake_color_lut(&master, self.rot, self.flipped, lut.as_ref())
         } else {
             to_color_image(&master)
         };
@@ -2926,6 +3043,8 @@ mod exif_tests {
 
 
 mod raw_tests {
+    #[allow(unused_imports)] // used by the raw tests; clippy sees the cfg(test) strip
+    use super::*;
 
     /// A real Sony ARW (raw.pixls.us, ILCE-7RM5): decodes, sane dimensions,
     /// and the white balance/levels produce a roughly neutral photo — a
