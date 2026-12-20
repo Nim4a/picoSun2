@@ -12,8 +12,33 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SETTLE: Duration = Duration::from_millis(220);
+const TILE_FALLBACK_DELAY: Duration = Duration::from_millis(220);
 const NOTCH: f32 = 40.0; // egui Options::line_scroll_speed: one wheel notch in points
 const FADE: f32 = 0.18; // crossfade seconds
+
+/// Premultiplied crossfade tints for `egui_glow` (`FRAMEBUFFER_SRGB` disabled,
+/// `GL_ONE / GL_ONE_MINUS_SRC_ALPHA`): RGB must scale linearly with alpha so
+/// `prev_srgb * (1 - t) + next_srgb * t` stays at constant luminance without
+/// `from_rgba_unmultiplied`'s gamma-curve overbrightness spike.
+fn crossfade_tints(progress: f32) -> (egui::Color32, egui::Color32) {
+    let t = progress.clamp(0.0, 1.0);
+    let beta = (t * 255.0).round() as u8;
+    let alpha = 255u8.saturating_sub(beta);
+    (
+        egui::Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha),
+        egui::Color32::from_rgba_premultiplied(beta, beta, beta, beta),
+    )
+}
+
+fn premul_tint(rgb: [u8; 3], scale: u8) -> egui::Color32 {
+    let s = scale as u16;
+    egui::Color32::from_rgba_premultiplied(
+        ((rgb[0] as u16 * s) / 255) as u8,
+        ((rgb[1] as u16 * s) / 255) as u8,
+        ((rgb[2] as u16 * s) / 255) as u8,
+        scale,
+    )
+}
 const TILE: f32 = 49.0; // Picasa strip tile height
 const BAR: f32 = 26.0; // info bar above the strip
 const CHIP_W: f32 = 40.0; // floating button, top-right of the window
@@ -209,6 +234,10 @@ pub struct App {
     index: usize,
     tex: Option<egui::TextureHandle>,      // settled photo
     prev_tex: Option<egui::TextureHandle>, // fading-out photo (old fades OUT on top)
+    shown_path: Option<PathBuf>,
+    prev_path: Option<PathBuf>,
+    wait_start: Option<Instant>,
+    backdrop_fade: Option<(PathBuf, Instant)>,
     fade: Option<Instant>,
     zoom: Zoom,
     error: Option<String>,
@@ -284,6 +313,10 @@ impl App {
             index: 0,
             tex: None,
             prev_tex: None,
+            shown_path: None,
+            prev_path: None,
+            wait_start: None,
+            backdrop_fade: None,
             fade: None,
             zoom: Zoom::default(),
             error: None,
@@ -406,6 +439,29 @@ impl App {
         self.show_current();
     }
 
+    fn present_tex(&mut self, tex: egui::TextureHandle, path: Option<PathBuf>, animate: bool) {
+        self.wait_start = None;
+        self.backdrop_fade = None;
+        if animate {
+            let same = self.tex.as_ref().is_some_and(|cur| cur.id() == tex.id());
+            if same {
+                self.prev_tex = None;
+                self.prev_path = None;
+                self.fade = None;
+            } else {
+                self.prev_tex = self.tex.take();
+                self.prev_path = self.shown_path.take();
+                self.fade = self.prev_tex.as_ref().map(|_| Instant::now());
+            }
+        } else {
+            self.prev_tex = None;
+            self.prev_path = None;
+            self.fade = None;
+        }
+        self.tex = Some(tex);
+        self.shown_path = path;
+    }
+
     /// Show the current index: fit landing, master decode queued on worker.
     fn show_current(&mut self) {
         self.reset_photo_state();
@@ -426,14 +482,15 @@ impl App {
         if let Some(h) = self.cached_master(&p) {
             // uploaded already this session: land instantly, no decode wait
             self.decoding = None;
-            self.prev_tex = self.tex.take();
-            self.tex = Some(h);
-            self.fade = Some(Instant::now());
+            self.present_tex(h, Some(p), true);
             self.prefetch_neighbors();
             return;
         }
-        self.decoding = Some(p.clone());
-        spawn_master(p, self.master_tx.clone());
+        self.decoding = Some(p);
+        self.wait_start = Some(Instant::now());
+        if let Some(path) = self.decoding.clone() {
+            spawn_master(path, self.master_tx.clone());
+        }
     }
 
     fn queue_exif(&mut self, p: PathBuf) {
@@ -603,13 +660,12 @@ impl App {
         let p = self.folder[self.index].clone();
         self.info_size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
         self.queue_exif(p.clone());
+        self.wait_start = None;
         if !self.thumbs.contains_key(&p) {
             self.queue_thumb(p.clone());
         } else if let Some(tile) = self.thumbs.get(&p).cloned() {
             // instant feedback: show the tile until the master lands
-            self.prev_tex = None;
-            self.tex = Some(tile);
-            self.fade = None;
+            self.present_tex(tile, Some(p), false);
         }
     }
 
@@ -623,13 +679,12 @@ impl App {
         if let Some(h) = self.cached_master(&p) {
             // seen this session: sharpen instantly (tile → master crossfade)
             self.decoding = None;
-            self.prev_tex = self.tex.take();
-            self.tex = Some(h);
-            self.fade = Some(Instant::now());
+            self.present_tex(h, Some(p), true);
             self.prefetch_neighbors();
             return;
         }
         self.decoding = Some(p.clone());
+        self.wait_start = None;
         spawn_master(p, self.master_tx.clone());
     }
 
@@ -646,9 +701,19 @@ impl App {
                         .iter()
                         .any(|(p, h)| *p == path && h.id() == t.id())
                 });
-                if is_current && !master_shown && self.fade.is_none() {
-                    self.prev_tex = None;
-                    self.tex = Some(tex.clone());
+                let allow_tile_preview = self.tex.is_none()
+                    || self.wait_start.is_none()
+                    || self
+                        .wait_start
+                        .is_some_and(|w| w.elapsed() >= TILE_FALLBACK_DELAY);
+                if is_current && !master_shown && allow_tile_preview && self.fade.is_none() {
+                    self.present_tex(tex.clone(), Some(path.clone()), true);
+                }
+                if self.shown_path.as_deref() == Some(path.as_path())
+                    && !self.thumbs.contains_key(&path)
+                    && self.fade.is_none()
+                {
+                    self.backdrop_fade = Some((path.clone(), Instant::now()));
                 }
                 self.thumbs.insert(path, tex);
             }
@@ -672,16 +737,14 @@ impl App {
                     let tex =
                         ctx.load_texture(path.display().to_string(), cimg, master_tex_opts());
                     self.put_master(path.clone(), tex.clone());
-                    // crossfade: old photo stays on top and fades OUT
-                    self.prev_tex = self.tex.take();
-                    self.tex = Some(tex);
-                    self.fade = Some(Instant::now());
+                    self.present_tex(tex, Some(path), true);
                     self.decoding = None;
                     self.prefetch_neighbors();
                 }
                 Err(e) => {
                     self.error = Some(format!("{}: {}", path.display(), e));
                     self.decoding = None;
+                    self.wait_start = None;
                 }
             }
         }
@@ -709,9 +772,7 @@ impl App {
                     .collect();
                 let first_tex = built[0].tex.clone();
                 if !self.edits() {
-                    self.tex = Some(first_tex);
-                    self.fade = None;
-                    self.prev_tex = None;
+                    self.present_tex(first_tex, Some(path.clone()), false);
                 }
                 self.frame = 0;
                 self.anim = Some(AnimData {
@@ -790,6 +851,10 @@ impl App {
                                 self.index = 0;
                                 self.tex = None;
                                 self.prev_tex = None;
+                                self.shown_path = None;
+                                self.prev_path = None;
+                                self.wait_start = None;
+                                self.backdrop_fade = None;
                                 self.fade = None;
                                 self.decoding = None;
                                 self.exif = None;
@@ -820,9 +885,8 @@ impl App {
                     if !self.zoom.locked {
                         self.set_mode(ZoomMode::Fit);
                     }
-                    self.prev_tex = self.tex.take();
-                    self.tex = Some(ctx.load_texture("clipboard", cimg, master_tex_opts()));
-                    self.fade = Some(Instant::now());
+                    let tex = ctx.load_texture("clipboard", cimg, master_tex_opts());
+                    self.present_tex(tex, None, true);
                     self.set_toast("Pasted clipboard image");
                 }
                 BgResult::Noop => {}
@@ -2287,23 +2351,23 @@ impl App {
                         let dyn_fr = DynamicImage::ImageRgba8(r);
                         let lut = self.enh.then(|| enhance_lut(&dyn_fr));
                         let cimg = bake_color_lut(&dyn_fr, self.rot, self.flipped, lut.as_ref());
+                        let anim_path = anim.path.clone();
                         if let Some(ctx) = self.ctx() {
-                            self.tex = Some(ctx.load_texture(
+                            let tex = ctx.load_texture(
                                 format!("{}#f{}", anim.path.display(), anim.current),
                                 cimg,
                                 master_tex_opts(),
-                            ));
-                            self.fade = None;
-                            self.prev_tex = None;
+                            );
+                            self.present_tex(tex, Some(anim_path), false);
                         }
                     }
                 }
                 return;
             } else if anim.frames.len() >= 2 && !self.edits() {
                 if let Some(fr) = anim.frames.get(anim.current) {
-                    self.tex = Some(fr.tex.clone());
-                    self.fade = None;
-                    self.prev_tex = None;
+                    let tex = fr.tex.clone();
+                    let anim_path = anim.path.clone();
+                    self.present_tex(tex, Some(anim_path), false);
                 }
                 return;
             }
@@ -2328,9 +2392,8 @@ impl App {
             t0.elapsed().as_millis()
         ));
         if let Some(ctx) = self.ctx() {
-            self.tex = Some(ctx.load_texture(label, cimg, master_tex_opts()));
-            self.fade = None;
-            self.prev_tex = None;
+            let tex = ctx.load_texture(label, cimg, master_tex_opts());
+            self.present_tex(tex, maybe_path, false);
         }
     }
 
@@ -2366,6 +2429,22 @@ impl eframe::App for App {
             if t.elapsed().as_secs_f32() >= FADE {
                 self.fade = None;
                 self.prev_tex = None;
+                self.prev_path = None;
+            }
+        }
+        if let Some((_, t)) = &self.backdrop_fade {
+            if t.elapsed().as_secs_f32() >= FADE {
+                self.backdrop_fade = None;
+            }
+        }
+        // Promote cached preview tile only if a slow master decode (e.g. RAW) exceeds TILE_FALLBACK_DELAY
+        if let Some(ws) = self.wait_start {
+            if ws.elapsed() >= TILE_FALLBACK_DELAY && self.fade.is_none() {
+                if let Some(p) = self.decoding.clone() {
+                    if let Some(tile) = self.thumbs.get(&p).cloned() {
+                        self.present_tex(tile, Some(p), true);
+                    }
+                }
             }
         }
         if self.toast.as_ref().is_some_and(|(_, t)| t.elapsed() >= TOAST_TTL) {
@@ -2395,9 +2474,8 @@ impl eframe::App for App {
         if let Some((idx, tex)) = anim_tex {
             self.frame = idx;
             if let Some(t) = tex {
-                self.tex = Some(t);
-                self.fade = None;
-                self.prev_tex = None;
+                let path = self.anim.as_ref().map(|a| a.path.clone());
+                self.present_tex(t, path, false);
             }
         }
         if anim_rebake {
@@ -2855,7 +2933,7 @@ impl eframe::App for App {
             }
         }
 
-        if self.fade.is_some() {
+        if self.fade.is_some() || self.backdrop_fade.is_some() {
             ctx.request_repaint();
         }
         if self.toast.is_some() {
@@ -3033,24 +3111,67 @@ impl App {
     /// dark tint. Nothing new is uploaded (the tile is already in VRAM) and the
     /// letterbox becomes a dim, blown-up version of the photo — never a void.
     fn paint_backdrop(&self, painter: &egui::Painter, area: egui::Rect, fs: bool) {
-        if fs {
-            if let Some(t) = self.current().and_then(|p| self.thumbs.get(p)) {
-                let ts = t.size_vec2();
-                if ts.x > 0.0 && ts.y > 0.0 {
-                    let k = (area.width() / ts.x).max(area.height() / ts.y) * 1.08;
-                    let r = egui::Rect::from_center_size(area.center(), ts * k);
-                    painter.image(
-                        t.id(),
-                        r,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::from_rgb(78, 82, 92), // tint ≈ 30% dim, never black
-                    );
-                    return;
-                }
-            }
-            painter.rect_filled(area, 0.0, egui::Color32::from_rgb(12, 13, 16));
-        } else {
+        if !fs {
             painter.rect_filled(area, 0.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 1));
+            return;
+        }
+        const AMBIENT: [u8; 3] = [48, 51, 58];
+        let base = egui::Color32::from_rgb(14, 15, 19);
+        painter.rect_filled(area, 0.0, base);
+
+        let cp = painter.with_clip_rect(area);
+        let draw_thumb = |t: &egui::TextureHandle, tint: egui::Color32| {
+            let ts = t.size_vec2();
+            if ts.x > 0.0 && ts.y > 0.0 {
+                let k = (area.width() / ts.x).max(area.height() / ts.y) * 1.08;
+                let r = egui::Rect::from_center_size(area.center(), ts * k);
+                cp.image(
+                    t.id(),
+                    r,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    tint,
+                );
+            }
+        };
+
+        let cur_thumb = self.shown_path.as_ref().and_then(|p| self.thumbs.get(p));
+        let prev_thumb = self.prev_path.as_ref().and_then(|p| self.thumbs.get(p));
+
+        if let Some(fade_t) = self.fade {
+            let same_photo = self.prev_path.is_some() && self.prev_path == self.shown_path;
+            if same_photo {
+                if let Some(t) = cur_thumb {
+                    draw_thumb(t, egui::Color32::from_rgb(AMBIENT[0], AMBIENT[1], AMBIENT[2]));
+                }
+                return;
+            }
+            let (prev_t, next_t) = crossfade_tints(fade_t.elapsed().as_secs_f32() / FADE);
+            match (prev_thumb, cur_thumb) {
+                (Some(pt), Some(nt)) => {
+                    draw_thumb(nt, egui::Color32::from_rgb(AMBIENT[0], AMBIENT[1], AMBIENT[2]));
+                    draw_thumb(pt, premul_tint(AMBIENT, prev_t.a()));
+                }
+                (Some(pt), None) => {
+                    draw_thumb(pt, premul_tint(AMBIENT, prev_t.a()));
+                }
+                (None, Some(nt)) => {
+                    draw_thumb(nt, premul_tint(AMBIENT, next_t.a()));
+                }
+                (None, None) => {}
+            }
+            return;
+        }
+
+        if let Some(t) = cur_thumb {
+            let scale = match &self.backdrop_fade {
+                Some((bp, bt)) if self.shown_path.as_ref() == Some(bp) => {
+                    ((bt.elapsed().as_secs_f32() / FADE).clamp(0.0, 1.0) * 255.0).round() as u8
+                }
+                _ => 255,
+            };
+            if scale > 0 {
+                draw_thumb(t, premul_tint(AMBIENT, scale));
+            }
         }
     }
 
@@ -3096,24 +3217,60 @@ impl App {
             self.tex.clone()
         };
 
-        // photo + crossfade (new beneath, old fades OUT smoothly on top)
+        // photo + crossfade (premultiplied alpha keeps constant luminance — no brightness spike)
         if let Some(tex) = active_tex.clone() {
             let size = tex.size_vec2();
             let rect = fit_rect(parea, size, &self.zoom);
-            for (pad, a) in [(6.0, 60u8), (14.0, 34), (26.0, 16)] {
-                painter.rect_filled(rect.expand(pad), 4.0, egui::Color32::from_black_alpha(a));
-            }
-            painter.image(tex.id(), rect, uv(), egui::Color32::WHITE);
-            if !comparing {
-                if let (Some(t), Some(prev)) = (self.fade, self.prev_tex.clone()) {
-                    let a = ((t.elapsed().as_secs_f32() / FADE).min(1.0) * 255.0) as u8;
-                    let alpha = 255u8.saturating_sub(a);
-                    if alpha > 0 {
-                        let ps = prev.size_vec2();
-                        let tint = egui::Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
-                        painter.image(prev.id(), fit_rect(parea, ps, &self.zoom), uv(), tint);
+            let paint_shadow = |r: egui::Rect, scale: u8| {
+                for (pad, a) in [(6.0, 60u8), (14.0, 34), (26.0, 16)] {
+                    let sa = ((a as u16 * scale as u16) / 255) as u8;
+                    if sa > 0 {
+                        painter.rect_filled(r.expand(pad), 4.0, egui::Color32::from_black_alpha(sa));
                     }
                 }
+            };
+            let fading = if !comparing {
+                self.fade.and_then(|t| {
+                    self.prev_tex
+                        .clone()
+                        .filter(|prev| prev.id() != tex.id())
+                        .map(|prev| (t, prev))
+                })
+            } else {
+                None
+            };
+            if let Some((t, prev)) = fading {
+                let (prev_tint, next_tint) = crossfade_tints(t.elapsed().as_secs_f32() / FADE);
+                let prev_rect = fit_rect(parea, prev.size_vec2(), &self.zoom);
+                let same_rect = (rect.min - prev_rect.min).length_sq() < 1.0
+                    && (rect.size() - prev_rect.size()).length_sq() < 1.0;
+                if same_rect {
+                    paint_shadow(rect, 255);
+                    painter.image(tex.id(), rect, uv(), egui::Color32::WHITE);
+                    if prev_tint.a() > 0 {
+                        painter.image(prev.id(), prev_rect, uv(), prev_tint);
+                    }
+                } else {
+                    if prev_tint.a() > 0 {
+                        paint_shadow(prev_rect, prev_tint.a());
+                        painter.image(prev.id(), prev_rect, uv(), prev_tint);
+                    }
+                    if next_tint.a() > 0 {
+                        paint_shadow(rect, next_tint.a());
+                        painter.image(tex.id(), rect, uv(), next_tint);
+                    }
+                    let ov = rect.intersect(prev_rect);
+                    if ov.is_positive() {
+                        let cp = painter.with_clip_rect(ov);
+                        cp.image(tex.id(), rect, uv(), egui::Color32::WHITE);
+                        if prev_tint.a() > 0 {
+                            cp.image(prev.id(), prev_rect, uv(), prev_tint);
+                        }
+                    }
+                }
+            } else {
+                paint_shadow(rect, 255);
+                painter.image(tex.id(), rect, uv(), egui::Color32::WHITE);
             }
         }
 
@@ -4655,5 +4812,35 @@ mod upgrade_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn crossfade_tints_are_premultiplied_and_sum_to_255() {
+        for step in 0..=100 {
+            let (prev_t, next_t) = crossfade_tints(step as f32 / 100.0);
+            // Premultiplied invariant: RGB channels equal alpha so egui_glow
+            // never applies sRGB gamma boost over GL_ONE_MINUS_SRC_ALPHA.
+            assert_eq!(prev_t.r(), prev_t.a());
+            assert_eq!(prev_t.g(), prev_t.a());
+            assert_eq!(prev_t.b(), prev_t.a());
+            assert_eq!(next_t.r(), next_t.a());
+            assert_eq!(next_t.g(), next_t.a());
+            assert_eq!(next_t.b(), next_t.a());
+            assert_eq!(prev_t.a() as u16 + next_t.a() as u16, 255);
+        }
+    }
+
+    #[test]
+    fn premul_tint_scales_channels_with_alpha() {
+        assert_eq!(premul_tint([48, 51, 58], 0), egui::Color32::TRANSPARENT);
+        assert_eq!(
+            premul_tint([48, 51, 58], 255),
+            egui::Color32::from_rgb(48, 51, 58)
+        );
+        let half = premul_tint([100, 200, 50], 128);
+        assert_eq!(half.a(), 128);
+        assert_eq!(half.r(), 50);
+        assert_eq!(half.g(), 100);
+        assert_eq!(half.b(), 25);
     }
 }

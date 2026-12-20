@@ -47,6 +47,11 @@ A fast, minimal photo viewer for Windows. Built with Rust and egui.
 - Registered as OpenWith for all photo and RAW formats
 - Never hijacks your default apps
 
+## What's new in 2.4.1
+
+- **Flicker-free photo crossfades & backdrop:** Fixed the brightness surge during photo transitions (switched crossfade tint from gamma-boosted unmultiplied RGBA to premultiplied alpha under `egui_glow`, clipped mismatched aspect ratios cleanly, eliminated premature 147px tile snaps on fast formats, and synchronized fullscreen backdrop crossfading).
+- **Non-blocking OS, clipboard & save operations:** Moved Recycle Bin, Open/Save dialogs, clipboard copy/paste, and full-res file encoding off the UI thread with bounded EXIF worker pooling, and fixed extended-path `\\?\` Recycle Bin handling and UTF-8-safe EXIF dates.
+
 ## What's new in 2.4.0
 
 - **EXIF HUD & Info Bar:** Zero-crate JPEG/TIFF + header-only RAW EXIF reader (`I` overlay + inline info bar summary: focal length, aperture, shutter, ISO).
@@ -151,6 +156,11 @@ MIT
 **Open with**
 - به‌عنوان OpenWith برای همهٔ فرمت‌های عکس و RAW ثبت می‌شود
 - هرگز برنامهٔ پیش‌فرض شما را عوض نمی‌کند
+
+## تغییرات نسخه ۲.۴.۱
+
+- **بارگذاری و جابه‌جایی بدون چشمک و تغییر روشنایی:** رفع جهش روشنایی هنگام تغییر عکس (اصلاح ترکیب آلفای premultiplied در رندر `egui_glow`، فید یکدست بین نسبت‌تصویرهای مختلف، حذف پرش لحظه‌ای به تامبنیل در فرمت‌های سریع و هم‌زمانی فید پس‌زمینهٔ فول‌اسکرین).
+- **روانی کامل رابط کاربری و رفع خطاهای بومی:** انتقال ذخیره، کلیپ‌بورد و حذف به ترد پس‌زمینه با پول محدود EXIF و اصلاح مسیرهای `\\?\` برای سطل زباله و ایمن‌سازی UTF-8 در تاریخ EXIF.
 
 ## تغییرات نسخه ۲.۴.۰
 
