@@ -1,22 +1,33 @@
 //! picoSun2 viewer — one file. Folder scan, decode cache, egui UI with strip.
 //! Feature parity with the picoSun session, minus the bugs we paid for.
 
+use crate::exif::{read_exif_info, ExifInfo};
+use crate::win32;
 use eframe::egui;
 use image::DynamicImage;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SETTLE: Duration = Duration::from_millis(220);
 const NOTCH: f32 = 40.0; // egui Options::line_scroll_speed: one wheel notch in points
 const FADE: f32 = 0.18; // crossfade seconds
 const TILE: f32 = 49.0; // Picasa strip tile height
-const BAR: f32 = 24.0; // info bar above the strip
+const BAR: f32 = 26.0; // info bar above the strip
 const CHIP_W: f32 = 40.0; // floating button, top-right of the window
 const CHIP_H: f32 = 30.0;
 const CHIP_GAP: f32 = 8.0;
+const TOAST_TTL: Duration = Duration::from_millis(2200);
+const SLIDESHOW_INTERVAL: Duration = Duration::from_millis(3500);
+const PARALLEL_THRESHOLD: usize = 262_144; // 512x512: skip rayon overhead on tiny thumbs
+
+/// Master photo texture options: linear magnification + mipmapped minification
+/// so 26MP photos fitted on 1080p stay crisp without moire/shimmer.
+fn master_tex_opts() -> egui::TextureOptions {
+    egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))
+}
 
 /// Geometry of the four floating buttons. Top row: leave fullscreen, close.
 /// Bottom row: rotate counter-clockwise, rotate clockwise.
@@ -155,6 +166,25 @@ impl Default for Zoom {
     }
 }
 
+struct AnimFrame {
+    tex: egui::TextureHandle,
+    raw: egui::ColorImage,
+    delay: Duration,
+}
+
+struct AnimData {
+    path: PathBuf,
+    frames: Vec<AnimFrame>,
+    current: usize,
+    playing: bool,
+    next_at: Instant,
+}
+
+enum DialogResult {
+    Open(Option<PathBuf>),
+    SaveAs(Option<PathBuf>),
+}
+
 pub struct App {
     folder: Vec<PathBuf>,
     index: usize,
@@ -163,6 +193,7 @@ pub struct App {
     fade: Option<Instant>,
     zoom: Zoom,
     error: Option<String>,
+    toast: Option<(String, Instant)>,
     pick_mode: bool, // Color Picker armed (K)
     rot: u8,         // 0/1/2/3 × 90° (R key, session: rotate)
     flipped: bool,   // H key flips horizontally
@@ -181,14 +212,29 @@ pub struct App {
     // loop re-spawned every in-flight tile every frame (60/s × 30 tiles),
     // flooding the tile pool so later tiles never decoded.
     queued_tiles: HashSet<PathBuf>,
+    inflight_tiles: HashSet<PathBuf>,
     prefetching: HashSet<PathBuf>, // neighbours decoding ahead of the wheel
     decoding: Option<PathBuf>,
     tile_rx: Receiver<(PathBuf, Result<Arc<DynamicImage>, String>)>,
     tile_tx: Sender<(PathBuf, Result<Arc<DynamicImage>, String>)>,
     master_rx: Receiver<(PathBuf, Result<egui::ColorImage, String>)>,
     master_tx: Sender<(PathBuf, Result<egui::ColorImage, String>)>,
-    master_tex: Vec<(PathBuf, egui::TextureHandle)>, // uploaded masters, LRU-8
+    master_tex: Vec<(PathBuf, egui::TextureHandle)>, // uploaded masters, LRU-4
     info_size: u64, // file size for the info bar: stat once, not per frame
+    show_info: bool,
+    exif: Option<(PathBuf, ExifInfo)>,
+    exif_tx: Sender<(PathBuf, ExifInfo)>,
+    exif_rx: Receiver<(PathBuf, ExifInfo)>,
+    anim: Option<AnimData>,
+    anim_tx: Sender<(PathBuf, Vec<(egui::ColorImage, Duration)>)>,
+    anim_rx: Receiver<(PathBuf, Vec<(egui::ColorImage, Duration)>)>,
+    confirm_delete: Option<PathBuf>,
+    slideshow: Option<Instant>,
+    dialog_open: bool,
+    dialog_tx: Sender<DialogResult>,
+    dialog_rx: Receiver<DialogResult>,
+    clipboard_img: Option<Arc<DynamicImage>>,
+    last_title: String,
     last_ctx: Option<egui::Context>, // stashed each update for retexture()
 }
 
@@ -205,6 +251,9 @@ impl App {
             .build_global();
         let (tile_tx, tile_rx) = channel();
         let (master_tx, master_rx) = channel();
+        let (exif_tx, exif_rx) = channel();
+        let (anim_tx, anim_rx) = channel();
+        let (dialog_tx, dialog_rx) = channel();
         let mut app = Self {
             folder: vec![],
             index: 0,
@@ -213,6 +262,7 @@ impl App {
             fade: None,
             zoom: Zoom::default(),
             error: None,
+            toast: None,
             pick_mode: false,
             rot: 0,
             flipped: false,
@@ -223,6 +273,7 @@ impl App {
             strip_hover: false,
             strip_on: true,
             queued_tiles: HashSet::new(),
+            inflight_tiles: HashSet::new(),
             prefetching: HashSet::new(),
             drag_accum: 0.0,
             menu_at: None,
@@ -235,6 +286,20 @@ impl App {
             master_tex: vec![],
             enh: false,
             info_size: 0,
+            show_info: false,
+            exif: None,
+            exif_tx,
+            exif_rx,
+            anim: None,
+            anim_tx,
+            anim_rx,
+            confirm_delete: None,
+            slideshow: None,
+            dialog_open: false,
+            dialog_tx,
+            dialog_rx,
+            clipboard_img: None,
+            last_title: String::from("picoSun2"),
             last_ctx: None,
         };
         if let Some(p) = start {
@@ -246,7 +311,25 @@ impl App {
     // ------------------------------------------------------------------ state
 
     fn current(&self) -> Option<&Path> {
+        if self.clipboard_img.is_some() {
+            return None;
+        }
         self.folder.get(self.index).map(|p| p.as_path())
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn reset_photo_state(&mut self) {
+        self.rot = 0;
+        self.flipped = false;
+        self.enh = false;
+        self.frame = 0;
+        self.pick_mode = false;
+        self.anim = None;
+        self.confirm_delete = None;
+        self.clipboard_img = None;
     }
 
     /// Re-read the folder, Explorer order, photos only.
@@ -269,6 +352,7 @@ impl App {
         self.folder = files;
         self.index = self.folder.iter().position(|p| p == anchor).unwrap_or(0);
         self.queued_tiles.clear(); // new folder: in-flight queues are stale
+        self.inflight_tiles.clear();
         self.prefetching.clear();
     }
 
@@ -285,12 +369,14 @@ impl App {
             self.error = Some(format!("not a file: {}", path.display()));
             return;
         }
+        self.clipboard_img = None;
         self.rescan(&path);
         self.show_current();
     }
 
     /// Show the current index: fit landing, master decode queued on worker.
     fn show_current(&mut self) {
+        self.reset_photo_state();
         let Some(p) = self.current().map(|p| p.to_path_buf()) else { return };
         self.error = None;
         self.info_size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
@@ -303,6 +389,8 @@ impl App {
         if !self.thumbs.contains_key(&p) {
             self.queue_thumb(p.clone());
         }
+        self.queue_exif(p.clone());
+        self.queue_anim(p.clone());
         if let Some(h) = self.cached_master(&p) {
             // uploaded already this session: land instantly, no decode wait
             self.decoding = None;
@@ -314,6 +402,32 @@ impl App {
         }
         self.decoding = Some(p.clone());
         spawn_master(p, self.master_tx.clone());
+    }
+
+    fn queue_exif(&mut self, p: PathBuf) {
+        if self.exif.as_ref().is_some_and(|(q, _)| q == &p) {
+            return;
+        }
+        let tx = self.exif_tx.clone();
+        let raw = is_raw(&p);
+        std::thread::spawn(move || {
+            let info = read_exif_info(&p, raw);
+            let _ = tx.send((p, info));
+        });
+    }
+
+    fn queue_anim(&mut self, p: PathBuf) {
+        if !maybe_animated(&p) {
+            return;
+        }
+        let tx = self.anim_tx.clone();
+        std::thread::spawn(move || {
+            if let Some(frames) = decode_anim_frames(&p) {
+                if frames.len() >= 2 {
+                    let _ = tx.send((p, frames));
+                }
+            }
+        });
     }
 
     /// Uploaded master textures: paging back shows the photo at once
@@ -364,6 +478,7 @@ impl App {
         if self.thumbs.contains_key(&path) || !self.queued_tiles.insert(path.clone()) {
             return;
         }
+        self.inflight_tiles.insert(path.clone());
         let tx = self.tile_tx.clone();
         // ponytail: TILES go to a SEPARATE pool sized to the CPU. On V: each
         // tile is a full 5184x3456 decode (~400ms); 2 threads meant 87 tiles
@@ -424,6 +539,7 @@ impl App {
         if next == self.index {
             return; // hard stop at folder edges
         }
+        self.reset_photo_state();
         self.index = next;
         self.error = None;
         if !self.zoom.locked {
@@ -433,6 +549,7 @@ impl App {
         }
         let p = self.folder[self.index].clone();
         self.info_size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        self.queue_exif(p.clone());
         if !self.thumbs.contains_key(&p) {
             self.queue_thumb(p.clone());
         } else if let Some(tile) = self.thumbs.get(&p).cloned() {
@@ -449,6 +566,7 @@ impl App {
         if self.decoding.as_deref() == Some(p.as_path()) {
             return; // already in flight
         }
+        self.queue_anim(p.clone());
         if let Some(h) = self.cached_master(&p) {
             // seen this session: sharpen instantly (tile → master crossfade)
             self.decoding = None;
@@ -462,9 +580,10 @@ impl App {
         spawn_master(p, self.master_tx.clone());
     }
 
-    /// Take tiles and masters off their worker channels; upload as textures.
+    /// Take tiles, masters, EXIF, animations and dialogs off worker channels.
     fn poll_decode(&mut self, ctx: &egui::Context) {
         while let Ok((path, res)) = self.tile_rx.try_recv() {
+            self.inflight_tiles.remove(&path);
             // a tile that fails to decode is just a grey slot
             if let Ok(img) = res {
                 let tex = upload(ctx, &path, &img);
@@ -489,7 +608,7 @@ impl App {
             if self.decoding.as_deref() != Some(path.as_path()) {
                 if let Ok(cimg) = res {
                     let tex =
-                        ctx.load_texture(path.display().to_string(), cimg, Default::default());
+                        ctx.load_texture(path.display().to_string(), cimg, master_tex_opts());
                     self.put_master(path, tex);
                 }
                 continue;
@@ -498,7 +617,7 @@ impl App {
                 Ok(cimg) => {
                     // conversion happened on the worker; this is GPU upload only
                     let tex =
-                        ctx.load_texture(path.display().to_string(), cimg, Default::default());
+                        ctx.load_texture(path.display().to_string(), cimg, master_tex_opts());
                     self.put_master(path.clone(), tex.clone());
                     // crossfade: old photo stays on top and fades OUT
                     self.prev_tex = self.tex.take();
@@ -511,6 +630,50 @@ impl App {
                     self.error = Some(format!("{}: {}", path.display(), e));
                     self.decoding = None;
                 }
+            }
+        }
+        while let Ok((path, info)) = self.exif_rx.try_recv() {
+            if self.current() == Some(path.as_path()) {
+                self.exif = Some((path, info));
+            }
+        }
+        while let Ok((path, frames)) = self.anim_rx.try_recv() {
+            if self.current() == Some(path.as_path()) && frames.len() >= 2 {
+                let first_delay = frames[0].1;
+                let built: Vec<AnimFrame> = frames
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (raw, delay))| {
+                        let tex = ctx.load_texture(
+                            format!("{}#f{}", path.display(), idx),
+                            raw.clone(),
+                            master_tex_opts(),
+                        );
+                        AnimFrame { tex, raw, delay }
+                    })
+                    .collect();
+                let first_tex = built[0].tex.clone();
+                if !self.edits() {
+                    self.tex = Some(first_tex);
+                    self.fade = None;
+                    self.prev_tex = None;
+                }
+                self.frame = 0;
+                self.anim = Some(AnimData {
+                    path,
+                    frames: built,
+                    current: 0,
+                    playing: true,
+                    next_at: Instant::now() + first_delay,
+                });
+            }
+        }
+        while let Ok(res) = self.dialog_rx.try_recv() {
+            self.dialog_open = false;
+            match res {
+                DialogResult::Open(Some(p)) => self.open(&p.to_string_lossy()),
+                DialogResult::SaveAs(Some(target)) => self.save_to_explicit_target(&target),
+                DialogResult::Open(None) | DialogResult::SaveAs(None) => {}
             }
         }
     }
@@ -562,38 +725,62 @@ fn spawn_master_impl(
         }
     });
     pool.spawn(move || {
+        let needs_raw_cache = save_cache && is_heavy_cache_format(&path) && !cache_is_fresh(&path);
         match read_image(&path).map(Arc::new) {
             Ok(arc) => {
-                // the master is already decoded: fill the strip's preview from
-                // it, so the tile queue does not decode the same frame again
-                if !thumb_is_fresh(&path) {
-                    let thumb = arc.thumbnail((TILE * 3.0) as u32, (TILE * 3.0) as u32);
-                    save_thumb_cache(&path, &thumb);
-                }
                 let cimg = to_color_image(&arc);
                 // pixel cache first: Color Picker / Save are ready on arrival
                 pixel_cache_put(path.clone(), arc.clone());
-                // disk cache: a full-res PNG beside the app (Z:, never C:).
-                // The RAW demosaic is 4s for 26MP; this removes it on the
-                // second open. Cache write failure is ignored — the next
-                // load just costs the 4s again, never worse than now.
-                if save_cache {
-                    save_to_disk_cache(&path, &arc);
-                    save_cache_meta(&path);
-                } else {
+                // Send to UI immediately so disk cache write never adds latency.
+                let _ = tx.send((path.clone(), Ok(cimg)));
+
+                let need_thumb = !thumb_is_fresh(&path);
+                if needs_raw_cache || need_thumb {
+                    static CACHE_POOL: std::sync::OnceLock<rayon::ThreadPool> =
+                        std::sync::OnceLock::new();
+                    let cpool = CACHE_POOL.get_or_init(|| {
+                        rayon::ThreadPoolBuilder::new()
+                            .num_threads(1)
+                            .thread_name(|_| "p2-cache".to_string())
+                            .build()
+                            .unwrap_or_else(|_| panic!("cache pool"))
+                    });
+                    cpool.spawn(move || {
+                        if need_thumb && !thumb_is_fresh(&path) {
+                            let thumb = arc.thumbnail((TILE * 3.0) as u32, (TILE * 3.0) as u32);
+                            save_thumb_cache(&path, &thumb);
+                        }
+                        if needs_raw_cache && !cache_is_fresh(&path) {
+                            save_to_disk_cache(&path, &arc);
+                            save_cache_meta(&path);
+                        }
+                    });
+                }
+                if !save_cache {
                     p2trace(&format!(
-                        "prefetch: {} {}ms",
-                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        "prefetch: {}ms",
                         t0.elapsed().as_millis()
                     ));
                 }
-                let _ = tx.send((path, Ok(cimg)));
             }
             Err(e) => {
                 let _ = tx.send((path, Err(e)));
             }
         }
     });
+}
+
+fn is_heavy_cache_format(path: &Path) -> bool {
+    if is_raw(path) {
+        return true;
+    }
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("tif" | "tiff" | "exr" | "hdr" | "avif")
+    )
 }
 
 /// The cache lives in a hidden subfolder next to the photos:
@@ -626,9 +813,6 @@ fn cache_thumb(path: &Path) -> std::path::PathBuf {
 /// A cached PNG is only valid while the source file has not changed. Store
 /// the source's mtime+len in a sidecar .meta — a cheap stdlib stat() check,
 /// no DB. Source edited after caching → stale entry → fresh demosaic.
-/// ponytail: mtime at 1s resolution (SystemTime); sub-second edits inside
-/// the same second share a stamp — a file rewriting itself that fast is not
-/// a photo viewer's problem.
 fn cache_is_fresh(path: &Path) -> bool {
     let meta = cache_meta_sidecar(path);
     let Ok(src) = std::fs::metadata(path) else {
@@ -646,7 +830,7 @@ fn cache_is_fresh(path: &Path) -> bool {
             .unwrap_or(0),
         src.len()
     );
-    cached.trim() == want
+    cached.trim() == want && cache_sidecar(path).exists()
 }
 
 fn save_cache_meta(path: &Path) {
@@ -660,34 +844,77 @@ fn save_cache_meta(path: &Path) {
                 .unwrap_or(0),
             src.len()
         );
+        let _ = std::fs::create_dir_all(cache_dir(path));
         let _ = std::fs::write(cache_meta_sidecar(path), s);
     }
 }
 
 fn save_to_disk_cache(path: &Path, img: &DynamicImage) {
+    use image::ImageEncoder;
     let p = cache_sidecar(path);
-    let mut buf = std::io::Cursor::new(Vec::new());
-    if img.write_to(&mut buf, image::ImageFormat::Png).is_ok() {
-        let _ = std::fs::create_dir_all(cache_dir(path));
-        let _ = std::fs::write(&p, buf.into_inner());
+    let _ = std::fs::create_dir_all(cache_dir(path));
+    let tmp = p.with_extension("png.tmp");
+    let Ok(file) = std::fs::File::create(&tmp) else { return };
+    let bw = std::io::BufWriter::with_capacity(256 * 1024, file);
+    let enc = image::codecs::png::PngEncoder::new_with_quality(
+        bw,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Sub,
+    );
+    let ok = match img {
+        DynamicImage::ImageRgb8(rgb) => enc
+            .write_image(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .is_ok(),
+        DynamicImage::ImageRgba8(rgba) => enc
+            .write_image(
+                rgba.as_raw(),
+                rgba.width(),
+                rgba.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .is_ok(),
+        _ => {
+            let rgb = img.to_rgb8();
+            enc.write_image(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .is_ok()
+        }
+    };
+    if ok {
+        let _ = std::fs::rename(&tmp, &p);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
 fn load_from_disk_cache(path: &Path) -> Option<Arc<DynamicImage>> {
-    let bytes = std::fs::read(cache_sidecar(path)).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
+    let f = std::fs::File::open(cache_sidecar(path)).ok()?;
+    let img = image::load(std::io::BufReader::new(f), image::ImageFormat::Png).ok()?;
     Some(Arc::new(img))
 }
 
+fn drop_cache_for(path: &Path) {
+    let _ = std::fs::remove_file(cache_sidecar(path));
+    let _ = std::fs::remove_file(cache_thumb(path));
+    let _ = std::fs::remove_file(cache_meta_sidecar(path));
+}
+
 fn read_image(path: &Path) -> Result<DynamicImage, String> {
-    // disk cache first: the decoded PNG is ~10x faster to load than a RAW
-    // demosaic (150ms vs 4s for 26MP). Written by spawn_master after the
-    // first successful decode.
-    if let Some(img) = load_from_disk_cache(path) {
-        if cache_is_fresh(path) {
+    // Check freshness metadata FIRST so stale cache files aren't read off disk.
+    if cache_is_fresh(path) {
+        if let Some(img) = load_from_disk_cache(path) {
             return Ok((*img).clone());
         }
-        // stale: the source changed since caching — drop and re-decode
+    } else if cache_sidecar(path).exists() || cache_meta_sidecar(path).exists() {
         let _ = std::fs::remove_file(cache_sidecar(path));
         let _ = std::fs::remove_file(cache_meta_sidecar(path));
     }
@@ -697,20 +924,6 @@ fn read_image(path: &Path) -> Result<DynamicImage, String> {
     decode_regular(path)
 }
 
-/// Same decode, but RAW takes the cheap no-demosaic path — a 147px thumb
-/// does not need bilinear (a full RAW demosaic per thumb was the stutter).
-/// ponytail: a tile decode is ~400ms (full 5184x3456 → thumbnail) on V:, so
-/// the caller caps the queue and a dedicated 2-thread pool keeps the master
-/// decode fast (see queue_thumb). No downscale here — full-res is served.
-///
-/// The 147px preview is cached on disk: a full JPEG decode per tile costs
-/// ~490ms, so an 87-photo strip burned 33s of CPU on every launch. The
-/// cached PNG is ~6KB and loads in ~5ms.
-/// Freshness of the 147px preview. The thumb file's own mtime IS the
-/// stamp — no sidecar. ponytail: it used `cache_is_fresh`, which reads the
-/// `.meta` sidecar that is only written when the MASTER is cached, so every
-/// photo whose master was never opened re-decoded its 24MP JPEG on each
-/// launch (the strip took 40s to fill; now ~0.3s).
 fn thumb_is_fresh(path: &Path) -> bool {
     let Ok(src) = std::fs::metadata(path) else {
         return false;
@@ -724,128 +937,8 @@ fn thumb_is_fresh(path: &Path) -> bool {
     }
 }
 
-fn read_thumb(path: &Path) -> Result<DynamicImage, String> {
-    let tp = cache_thumb(path);
-    if let Ok(bytes) = std::fs::read(&tp) {
-        if thumb_is_fresh(path) {
-            if let Ok(img) = image::load_from_memory(&bytes) {
-                return Ok(img);
-            }
-        }
-        let _ = std::fs::remove_file(&tp); // stale or corrupt
-    }
-    let src = if is_raw(path) {
-        read_raw(path, false)?
-    } else {
-        decode_regular(path)?
-    };
-    let thumb = src.thumbnail((TILE * 3.0) as u32, (TILE * 3.0) as u32);
-    save_thumb_cache(path, &thumb);
-    Ok(thumb)
-}
-
-/// Best-effort write of a 147px preview: a failed write just costs a decode
-/// next launch, never a wrong picture. Shared by read_thumb and the master
-/// worker (which already holds the decoded frame, so the tile queue does not
-/// pay for the same 24MP decode a second time).
-fn save_thumb_cache(path: &Path, thumb: &DynamicImage) {
-    let mut buf = std::io::Cursor::new(Vec::new());
-    if thumb.write_to(&mut buf, image::ImageFormat::Png).is_ok() {
-        let _ = std::fs::create_dir_all(cache_dir(path));
-        let _ = std::fs::write(cache_thumb(path), buf.into_inner());
-    }
-}
-
-/// EXIF orientation (0x0112) from the file's own APP1: 1x1 JPEGs carry no
-/// pixel-side orientation, and the `image` crate does not rotate them. A
-/// camera frame stored sideways (orientation 6/8) otherwise opens tilted.
-/// The sensor output never carries this stamp — RAW files do, and rawler
-/// applies its own crop; this is a read-only hint for JPEG and TIFF masters.
-fn exif_orientation(path: &Path) -> u16 {
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return 1,
-    };
-    use std::io::{Read, Seek, SeekFrom};
-    let mut head = [0u8; 2];
-    if f.read_exact(&mut head).is_err() || &head != b"\xff\xd8" {
-        return 1;
-    }
-    loop {
-        let mut m = [0u8; 2];
-        if f.read_exact(&mut m).is_err() || m[0] != 0xFF {
-            return 1;
-        }
-        let mut len = [0u8; 2];
-        if f.read_exact(&mut len).is_err() {
-            return 1;
-        }
-        let seglen = u16::from_be_bytes(len) as u64;
-        if seglen < 2 {
-            return 1;
-        }
-        if m[1] == 0xE1 {
-            let mut seg = vec![0u8; (seglen - 2) as usize];
-            if f.read_exact(&mut seg).is_err() {
-                return 1;
-            }
-            if seg.starts_with(b"Exif\0\0") {
-                let t = &seg[6..];
-                if t.len() < 8 {
-                    return 1;
-                }
-                let le = &t[0..4] == b"II*\0";
-                let rd = |b: &[u8], off: usize| -> u16 {
-                    let v = [b[off], b[off + 1]];
-                    if le { u16::from_le_bytes(v) } else { u16::from_be_bytes(v) }
-                };
-                let rd32 = |b: &[u8], off: usize| -> u32 {
-                    let v = [b[off], b[off + 1], b[off + 2], b[off + 3]];
-                    if le { u32::from_le_bytes(v) } else { u32::from_be_bytes(v) }
-                };
-                if rd32(t, 4) as usize >= t.len() {
-                    return 1;
-                }
-                let off = rd32(t, 4) as usize;
-                if off + 2 > t.len() {
-                    return 1;
-                }
-                let n = rd(t, off) as usize;
-                for i in 0..n {
-                    let eo = off + 2 + i * 12;
-                    if eo + 12 > t.len() {
-                        break;
-                    }
-                    if rd(t, eo) == 0x0112 && rd(t, eo + 2) == 3 && rd32(t, eo + 4) >= 1 {
-                        let v = rd(t, eo + 8);
-                        if (1..=8).contains(&v) {
-                            return v;
-                        }
-                    }
-                }
-                return 1;
-            }
-        }
-        if f.seek(SeekFrom::Current((seglen - 2) as i64)).is_err() {
-            return 1;
-        }
-        // SOS starts the scan data; EXIF must have been seen by now
-        if m[1] == 0xDA {
-            return 1;
-        }
-    }
-}
-
-fn decode_regular(path: &Path) -> Result<DynamicImage, String> {
-    let img = image::ImageReader::open(path)
-        .and_then(|r| r.with_guessed_format())
-        .map_err(|e| e.to_string())?
-        .decode()
-        .map_err(|e| e.to_string())?;
-    // fix sideways-stored camera frames: apply the EXIF orientation once,
-    // here in the decoder, so thumbs, masters, save and rotation bounds
-    // all see the same upright pixels (see exif_orientation).
-    let (rot, flip) = match exif_orientation(path) {
+fn orientation_to_xform(orient: u16) -> (u8, bool) {
+    match orient {
         2 => (0, true),
         3 => (2, false),
         4 => (2, true),
@@ -854,20 +947,127 @@ fn decode_regular(path: &Path) -> Result<DynamicImage, String> {
         7 => (1, true),
         8 => (3, false),
         _ => (0, false),
-    };
-    Ok(apply_xform(&img, rot, flip))
+    }
 }
 
-/// RAW (ARW/CR2/NEF/…): rawloader reads the sensor data; the camera's own
-/// white balance and black/white levels are applied per channel (old viewer:
-/// "16 bits with the camera's own white balance"). `smooth` = bilinear-ish
-/// demosaic for the photo; `false` = 2×2 CFA block average for thumbs.
+fn raw_orientation_to_u16(o: rawler::decoders::Orientation) -> u16 {
+    use rawler::decoders::Orientation::*;
+    match o {
+        Normal | Unknown => 1,
+        HorizontalFlip => 2,
+        Rotate180 => 3,
+        VerticalFlip => 4,
+        Transpose => 5,
+        Rotate90 => 6,
+        Transverse => 7,
+        Rotate270 => 8,
+    }
+}
+
+fn try_raw_preview_thumb(path: &Path) -> Option<DynamicImage> {
+    let src = rawler::rawsource::RawSource::new(path).ok()?;
+    let dec = rawler::get_decoder(&src).ok()?;
+    let params = rawler::decoders::RawDecodeParams::default();
+    let orient = dec
+        .raw_metadata(&src, &params)
+        .ok()
+        .and_then(|m| m.exif.orientation)
+        .unwrap_or(1);
+    let img = dec
+        .preview_image(&src, &params)
+        .ok()
+        .flatten()
+        .or_else(|| dec.thumbnail_image(&src, &params).ok().flatten())?;
+    let (rot, flip) = orientation_to_xform(orient);
+    Some(if rot != 0 || flip {
+        apply_xform(&img, rot, flip)
+    } else {
+        img
+    })
+}
+
+fn read_thumb(path: &Path) -> Result<DynamicImage, String> {
+    let tp = cache_thumb(path);
+    if thumb_is_fresh(path) {
+        if let Ok(f) = std::fs::File::open(&tp) {
+            if let Ok(img) = image::load(std::io::BufReader::new(f), image::ImageFormat::Png) {
+                return Ok(img);
+            }
+        }
+    }
+    if tp.exists() {
+        let _ = std::fs::remove_file(&tp); // stale or corrupt
+    }
+    let src = if is_raw(path) {
+        match try_raw_preview_thumb(path) {
+            Some(p) => p,
+            None => read_raw(path, false)?,
+        }
+    } else {
+        decode_regular(path)?
+    };
+    let thumb = src.thumbnail((TILE * 3.0) as u32, (TILE * 3.0) as u32);
+    save_thumb_cache(path, &thumb);
+    Ok(thumb)
+}
+
+/// Best-effort atomic write of a 147px preview.
+fn save_thumb_cache(path: &Path, thumb: &DynamicImage) {
+    let tp = cache_thumb(path);
+    let _ = std::fs::create_dir_all(cache_dir(path));
+    let tmp = tp.with_extension("t.png.tmp");
+    if let Ok(f) = std::fs::File::create(&tmp) {
+        let mut bw = std::io::BufWriter::new(f);
+        if thumb.write_to(&mut bw, image::ImageFormat::Png).is_ok() {
+            let _ = std::fs::rename(&tmp, &tp);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// EXIF orientation (0x0112) from the file's own APP1: 1x1 JPEGs carry no
+/// pixel-side orientation, and the `image` crate does not rotate them. A
+/// camera frame stored sideways (orientation 6/8) otherwise opens tilted.
+#[cfg(test)]
+fn exif_orientation(path: &Path) -> u16 {
+    crate::exif::read_jpeg_exif(path).orientation
+}
+
+fn decode_regular(path: &Path) -> Result<DynamicImage, String> {
+    let img = image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(|e| e.to_string())?
+        .decode()
+        .map_err(|e| e.to_string())?;
+    let (rot, flip) = orientation_to_xform(crate::exif::read_jpeg_exif(path).orientation);
+    Ok(if rot != 0 || flip {
+        apply_xform(&img, rot, flip)
+    } else {
+        img
+    })
+}
+
+/// RAW (ARW/CR2/NEF/…): rawler reads the sensor data; the camera's own
+/// white balance and black/white levels are applied per channel. `smooth` =
+/// pre-normalized parallel 5x5 neighborhood demosaic for the photo; `false` =
+/// 2×2 CFA block average for thumbs. Respects `raw.orientation`.
 fn read_raw(path: &Path, smooth: bool) -> Result<DynamicImage, String> {
     let raw = rawler::decode_file(path).map_err(|e| e.to_string())?;
     let (w, h) = (raw.width, raw.height);
     if w < 16 || h < 16 {
         return Err("raw too small".into());
     }
+    let raw_orient = raw_orientation_to_u16(raw.orientation);
+    let (rot, flip) = orientation_to_xform(raw_orient);
+    let orient_if_needed = |img: DynamicImage| -> DynamicImage {
+        if rot != 0 || flip {
+            apply_xform(&img, rot, flip)
+        } else {
+            img
+        }
+    };
+
     // usable area: the recommended crop, else the active sensor area
     let (l, t, cw, ch) = match raw.crop_area.or(raw.active_area) {
         Some(r) => (
@@ -891,15 +1091,18 @@ fn read_raw(path: &Path, smooth: bool) -> Result<DynamicImage, String> {
     } else {
         [bl.first().map(|r| r.as_f32()).unwrap_or(0.0); 4]
     };
-    // CFA pattern (absent for monochrome sensors → every pixel is channel 0,
-    // which the generic path turns into neutral grey)
+    let inv_span: [f32; 4] = [
+        1.0 / (white[0].max(black[0] + 1.0) - black[0]),
+        1.0 / (white[1].max(black[1] + 1.0) - black[1]),
+        1.0 / (white[2].max(black[2] + 1.0) - black[2]),
+        1.0 / (white[3].max(black[3] + 1.0) - black[3]),
+    ];
     let cfa = match &raw.photometric {
         rawler::rawimage::RawPhotometricInterpretation::Cfa(cfg) => Some(&cfg.cfa),
         _ => None,
     };
     let col_of = |y: usize, x: usize| cfa.map_or(0, |c| c.color_at(y, x));
 
-    // linear sensor value → display gamma (LUT: powf per pixel is 12MP×3 calls)
     let mut lut = [0u8; 1024];
     for (i, v) in lut.iter_mut().enumerate() {
         *v = ((i as f32 / 1023.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8;
@@ -907,39 +1110,35 @@ fn read_raw(path: &Path, smooth: bool) -> Result<DynamicImage, String> {
     let gamma = |v: f32| lut[(v.clamp(0.0, 1.0) * 1023.0) as usize];
     let norm = |data: &[u16], x: usize, y: usize, c: usize| -> f32 {
         let s = data[y * w + x] as f32;
-        let blk = black[c.min(3)];
-        let wht = white[c.min(3)].max(blk + 1.0);
-        ((s - blk) / (wht - blk)).clamp(0.0, 1.0)
+        let cc = c.min(3);
+        ((s - black[cc]) * inv_span[cc]).clamp(0.0, 1.0)
     };
 
     match &raw.data {
         rawler::RawImageData::Integer(data) => {
             if raw.cpp == 3 {
-                // pre-demosaiced RGB raw (some DNGs): straight normalize
                 let mut rgb = Vec::with_capacity(cw * ch * 3);
                 for y in t..t + ch {
                     for x in l..l + cw {
                         for c in 0..3 {
                             let s = data[(y * w + x) * 3 + c] as f32;
-                            let blk = black[c];
-                            let wht = white[c].max(blk + 1.0);
-                            rgb.push(gamma(((s - blk) / (wht - blk)).clamp(0.0, 1.0) * wb_of(c)));
+                            let v = ((s - black[c]) * inv_span[c]).clamp(0.0, 1.0);
+                            rgb.push(gamma(v * wb_of(c)));
                         }
                     }
                 }
-                return Ok(DynamicImage::ImageRgb8(
+                let img = DynamicImage::ImageRgb8(
                     image::RgbImage::from_raw(cw as u32, ch as u32, rgb)
                         .ok_or("raw rgb buffer")?,
-                ));
+                );
+                return Ok(orient_if_needed(img));
             }
             if raw.cpp != 1 {
                 return Err(format!("raw cpp {} not supported", raw.cpp));
             }
-            let mut out;
             if !smooth {
-                // thumb: average each 2×2 CFA block → one correct-color pixel
                 let (ow, oh) = (cw / 2, ch / 2);
-                out = vec![0u8; ow * oh * 3];
+                let mut out = vec![0u8; ow * oh * 3];
                 for y in 0..oh {
                     for x in 0..ow {
                         let mut sums = [0f32; 4];
@@ -951,8 +1150,6 @@ fn read_raw(path: &Path, smooth: bool) -> Result<DynamicImage, String> {
                             cnts[c] += 1;
                         }
                         for c in 0..3 {
-                            // monochrome sensors land everything in bucket 0:
-                            // fall back to it so the thumb is grey, not black
                             let v = if cnts[c] > 0 {
                                 sums[c] / cnts[c] as f32
                             } else if cnts[0] > 0 {
@@ -964,90 +1161,171 @@ fn read_raw(path: &Path, smooth: bool) -> Result<DynamicImage, String> {
                         }
                     }
                 }
-                return Ok(DynamicImage::ImageRgb8(
+                let img = DynamicImage::ImageRgb8(
                     image::RgbImage::from_raw(ow as u32, oh as u32, out)
                         .ok_or("raw thumb buffer")?,
-                ));
+                );
+                return Ok(orient_if_needed(img));
             }
-            // photo: per-pixel demosaic — own channel from the centre, the
-            // others averaged from same-colour neighbours in a 5×5 window
-            // (works for any CFA incl. X-Trans)
-            out = vec![0u8; cw * ch * 3];
-            // ponytail: this used to run inside spawn_master's 1-thread pool,
-            // where nested par_* SATURATED the pool and serialised (12.4s vs
-            // 3.8s for 26MP). The master pool is multi-threaded now, so the
-            // rows parallelise for real. Full resolution preserved — only the
-            // loop is parallel. col_of() per pixel is the correct CFA source:
-            // a 2×2-parity hoist broke colours on ARWs with a crop offset
-            // (the CFA origin is NOT always the crop origin — R/G/B swapped).
+
+            // Pre-normalize crop region & cache CFA color once per pixel, then
+            // accumulate R/G/B in a single 5x5 pass per pixel in parallel.
             use rayon::prelude::*;
+            let mut norm_crop = vec![0.0f32; cw * ch];
+            let mut col_crop = vec![0u8; cw * ch];
+            norm_crop
+                .par_chunks_mut(cw)
+                .zip(col_crop.par_chunks_mut(cw))
+                .enumerate()
+                .for_each(|(y, (nrow, crow))| {
+                    let ay = y + t;
+                    let src_row = &data[ay * w..];
+                    for x in 0..cw {
+                        let ax = x + l;
+                        let c = col_of(ay, ax).min(3);
+                        crow[x] = c as u8;
+                        let s = src_row[ax] as f32;
+                        nrow[x] = ((s - black[c]) * inv_span[c]).clamp(0.0, 1.0);
+                    }
+                });
+
+            let mut out = vec![0u8; cw * ch * 3];
+            let wb0 = wb_of(0);
+            let wb1 = wb_of(1);
+            let wb2 = wb_of(2);
             out.par_chunks_mut(cw * 3).enumerate().for_each(|(y, row)| {
+                let y0 = y.saturating_sub(2);
+                let y1 = (y + 2).min(ch - 1);
                 for x in 0..cw {
-                    let (ax, ay) = (x + l, y + t);
-                    let own = col_of(ay, ax).min(3);
-                    for c in 0..3 {
-                        let mut sum = 0.0f32;
-                        let mut n = 0u32;
-                        for dy in -2i32..=2 {
-                            for dx in -2i32..=2 {
-                                let (nx, ny) = (ax as i32 + dx, ay as i32 + dy);
-                                if nx < l as i32
-                                    || ny < t as i32
-                                    || nx >= (l + cw) as i32
-                                    || ny >= (t + ch) as i32
-                                {
-                                    continue;
-                                }
-                                let (nx, ny) = (nx as usize, ny as usize);
-                                if col_of(ny, nx) == c {
-                                    sum += norm(data, nx, ny, c);
-                                    n += 1;
-                                }
+                    let x0 = x.saturating_sub(2);
+                    let x1 = (x + 2).min(cw - 1);
+                    let own_val = norm_crop[y * cw + x];
+                    let mut sums = [0.0f32; 3];
+                    let mut cnts = [0u32; 3];
+                    for ny in y0..=y1 {
+                        let nr = &norm_crop[ny * cw..];
+                        let cr = &col_crop[ny * cw..];
+                        for nx in x0..=x1 {
+                            let cc = cr[nx] as usize;
+                            if cc < 3 {
+                                sums[cc] += nr[nx];
+                                cnts[cc] += 1;
                             }
                         }
-                        let v = if n > 0 {
-                            sum / n as f32
-                        } else {
-                            norm(data, ax, ay, own)
-                        };
-                        row[x * 3 + c] = gamma(v * wb_of(c));
                     }
+                    let vr = if cnts[0] > 0 { sums[0] / cnts[0] as f32 } else { own_val };
+                    let vg = if cnts[1] > 0 { sums[1] / cnts[1] as f32 } else { own_val };
+                    let vb = if cnts[2] > 0 { sums[2] / cnts[2] as f32 } else { own_val };
+                    let idx = x * 3;
+                    row[idx] = gamma(vr * wb0);
+                    row[idx + 1] = gamma(vg * wb1);
+                    row[idx + 2] = gamma(vb * wb2);
                 }
             });
-            Ok(DynamicImage::ImageRgb8(
+            let img = DynamicImage::ImageRgb8(
                 image::RgbImage::from_raw(cw as u32, ch as u32, out).ok_or("raw buffer")?,
-            ))
+            );
+            Ok(orient_if_needed(img))
         }
         rawler::RawImageData::Float(_) => Err("float-encoded raw not supported".into()),
     }
 }
 
-/// Count frames of a GIF via its logical screen + image descriptors (cheap).
-fn count_frames(path: &Path) -> i64 {
-    // ponytail: header scan only — good enough to enable/disable frame nav.
-    // Read the file in chunks instead of all at once: a 30MB GIF was pulled
-    // wholly into memory just to count 0x21 bytes.
-    use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else { return 1 };
-    let mut buf = [0u8; 64 * 1024];
-    let mut count = 0i64;
-    loop {
-        let n = match f.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        count += buf[..n].iter().filter(|&&x| x == 0x21).count() as i64;
-    }
-    count.max(1)
+fn maybe_animated(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("gif" | "webp" | "png")
+    )
 }
 
-/// RGB→RGBA for the GPU. `ColorImage::from_rgb` converts the RGB source
-/// straight into the texture buffer — `to_rgba8()` would allocate a
-/// separate 71MB RGBA copy first (measured 53ms per 24MP photo, pure waste).
+fn clamp_anim_delay(d: Duration) -> Duration {
+    if d.as_millis() < 20 {
+        Duration::from_millis(100)
+    } else {
+        d
+    }
+}
+
+fn decode_anim_frames(path: &Path) -> Option<Vec<(egui::ColorImage, Duration)>> {
+    use image::AnimationDecoder;
+
+    const MAX_FRAMES: usize = 240;
+    const MAX_BYTES: usize = 256 * 1024 * 1024;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let f = std::fs::File::open(path).ok()?;
+    let br = std::io::BufReader::new(f);
+
+    let frames: image::Frames<'_> = match ext.as_str() {
+        "gif" => image::codecs::gif::GifDecoder::new(br).ok()?.into_frames(),
+        "webp" => {
+            let dec = image::codecs::webp::WebPDecoder::new(br).ok()?;
+            if !dec.has_animation() {
+                return None;
+            }
+            dec.into_frames()
+        }
+        "png" => {
+            let dec = image::codecs::png::PngDecoder::new(br).ok()?;
+            if !dec.is_apng().unwrap_or(false) {
+                return None;
+            }
+            dec.apng().ok()?.into_frames()
+        }
+        _ => return None,
+    };
+
+    let mut out = Vec::new();
+    let mut bytes_used = 0usize;
+    for fr_res in frames {
+        let fr = fr_res.ok()?;
+        let delay = clamp_anim_delay(Duration::from(fr.delay()));
+        let rgba = fr.into_buffer();
+        let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+        bytes_used += w * h * 4;
+        if out.len() >= MAX_FRAMES || bytes_used > MAX_BYTES {
+            break;
+        }
+        let cimg = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
+        out.push((cimg, delay));
+    }
+    if out.len() >= 2 { Some(out) } else { None }
+}
+
+/// RGB→RGBA for the GPU. Parallelized for large images (24MP+) so worker
+/// decode-to-ColorImage finishes faster without losing pixel parity.
 fn to_color_image(img: &DynamicImage) -> egui::ColorImage {
+    use rayon::prelude::*;
+
     let (w, h) = (img.width() as usize, img.height() as usize);
+    let n = w * h;
     match img {
-        DynamicImage::ImageRgb8(rgb) => egui::ColorImage::from_rgb([w, h], rgb.as_raw()),
+        DynamicImage::ImageRgb8(rgb) => {
+            if n >= PARALLEL_THRESHOLD {
+                let raw = rgb.as_raw();
+                let mut pixels = vec![egui::Color32::BLACK; n];
+                pixels
+                    .par_chunks_mut(65536)
+                    .zip(raw.par_chunks(65536 * 3))
+                    .for_each(|(dst, src)| {
+                        for (d, s) in dst.iter_mut().zip(src.as_chunks::<3>().0.iter()) {
+                            *d = egui::Color32::from_rgb(s[0], s[1], s[2]);
+                        }
+                    });
+                egui::ColorImage {
+                    size: [w, h],
+                    pixels,
+                }
+            } else {
+                egui::ColorImage::from_rgb([w, h], rgb.as_raw())
+            }
+        }
         DynamicImage::ImageRgba8(rgba) => {
             egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw())
         }
@@ -1118,21 +1396,13 @@ fn apply_xform(img: &DynamicImage, rot: u8, flipped: bool) -> DynamicImage {
 }
 
 /// Display bake: rotate/flip + enhance straight into a ColorImage, one pass.
-///
-/// The save path needs a DynamicImage because it re-encodes the file, but the
-/// screen only needs RGBA. Routing a rotate through image-crate rotate90 +
-/// apply_enhance + to_color_image copied the same 26MP picture three times per
-/// keypress (~250MB of traffic); this reads each source pixel once.
 #[cfg(test)]
 fn bake_color(img: &DynamicImage, rot: u8, flipped: bool, enh: bool) -> egui::ColorImage {
     let lut = if enh { Some(enhance_lut(img)) } else { None };
     bake_color_lut(img, rot, flipped, lut.as_ref())
 }
 
-/// Per-path cache of the enhance LUT: rotating with enhance on used to
-/// re-scan the master's histogram on every keypress. The LUT depends only
-/// on the master pixels, so one entry per photo is enough; pixel_cache_put
-/// drops it whenever the master content is replaced (save).
+/// Per-path cache of the enhance LUT.
 type LutEntry = (PathBuf, [u8; 768]);
 
 fn lut_cache() -> &'static Mutex<Vec<LutEntry>> {
@@ -1156,41 +1426,55 @@ fn enhance_lut_for(path: &Path, img: &DynamicImage) -> [u8; 768] {
     l
 }
 
+#[inline(always)]
+fn pixels_write(dst: &mut egui::Color32, r: u8, g: u8, b: u8, a: u8) {
+    *dst = if a == 255 {
+        egui::Color32::from_rgb(r, g, b)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(r, g, b, a)
+    };
+}
+
 fn bake_color_lut(
     img: &DynamicImage,
     rot: u8,
     flipped: bool,
     lut: Option<&[u8; 768]>,
 ) -> egui::ColorImage {
+    use rayon::prelude::*;
+
     if rot.is_multiple_of(4) && !flipped {
         return color_image_with_lut(img, lut);
     }
-    let Some(src) = (match img {
-        DynamicImage::ImageRgb8(b) => Some(b.as_raw()),
-        _ => None,
-    }) else {
-        // 16-bit or exotic layout: correctness over speed
-        let d = apply_xform(img, rot, flipped);
-        return color_image_with_lut(&d, lut);
+    let (src, ch): (&[u8], usize) = match img {
+        DynamicImage::ImageRgb8(b) => (b.as_raw(), 3),
+        DynamicImage::ImageRgba8(b) => (b.as_raw(), 4),
+        _ => {
+            // 16-bit or exotic layout: correctness over speed
+            let d = apply_xform(img, rot, flipped);
+            return color_image_with_lut(&d, lut);
+        }
     };
     let (swi, shi) = (img.width() as usize, img.height() as usize);
     let (dwi, dhi) = if rot % 2 == 1 { (shi, swi) } else { (swi, shi) };
     let mut pixels = vec![egui::Color32::BLACK; dwi * dhi];
-    // Blocked so a strided source walk stays inside L1: a 26MP rotate90 is a
-    // transpose, and a naive per-pixel transpose misses cache on every read.
+    // Blocked for L1 cache locality + parallelized across row strips.
     const T: usize = 32;
-    for dy0 in (0..dhi).step_by(T) {
+    let fill_strip = |strip_idx: usize, strip: &mut [egui::Color32]| {
+        let dy0 = strip_idx * T;
+        let dy_end = (dy0 + T).min(dhi);
         for dx0 in (0..dwi).step_by(T) {
-            for dy in dy0..(dy0 + T).min(dhi) {
-                let out_row = dy * dwi;
-                for dx in dx0..(dx0 + T).min(dwi) {
+            let dx_end = (dx0 + T).min(dwi);
+            for dy in dy0..dy_end {
+                let out_row = (dy - dy0) * dwi;
+                for dx in dx0..dx_end {
                     let x = if flipped { dwi - 1 - dx } else { dx };
                     // image crate's rotate90 is clockwise: dest(x,y) <- src(y,h-1-x)
                     let i = match rot & 3 {
-                        1 => ((shi - 1 - x) * swi + dy) * 3,
-                        2 => ((shi - 1 - dy) * swi + swi - 1 - x) * 3,
-                        3 => (x * swi + swi - 1 - dy) * 3,
-                        _ => (dy * swi + x) * 3,
+                        1 => ((shi - 1 - x) * swi + dy) * ch,
+                        2 => ((shi - 1 - dy) * swi + swi - 1 - x) * ch,
+                        3 => (x * swi + swi - 1 - dy) * ch,
+                        _ => (dy * swi + x) * ch,
                     };
                     let (mut r, mut g, mut b) = (src[i], src[i + 1], src[i + 2]);
                     if let Some(l) = lut {
@@ -1198,9 +1482,25 @@ fn bake_color_lut(
                         g = l[256 + g as usize];
                         b = l[512 + b as usize];
                     }
-                    pixels[out_row + dx] = egui::Color32::from_rgb(r, g, b);
+                    pixels_write(
+                        &mut strip[out_row + dx],
+                        r,
+                        g,
+                        b,
+                        if ch == 4 { src[i + 3] } else { 255 },
+                    );
                 }
             }
+        }
+    };
+    if dwi * dhi >= PARALLEL_THRESHOLD {
+        pixels
+            .par_chunks_mut(dwi * T)
+            .enumerate()
+            .for_each(|(si, strip)| fill_strip(si, strip));
+    } else {
+        for (si, strip) in pixels.chunks_mut(dwi * T).enumerate() {
+            fill_strip(si, strip);
         }
     }
     egui::ColorImage {
@@ -1209,31 +1509,43 @@ fn bake_color_lut(
     }
 }
 
-/// Master bytes -> ColorImage, applying the LUT inline. One sequential read,
-/// one write: this is the pass that used to be `apply_lut_owned` (a full
-/// 72MB clone) followed by a separate `to_color_image` copy.
+/// Master bytes -> ColorImage, applying the LUT inline in parallel when large.
 fn color_image_with_lut(img: &DynamicImage, lut: Option<&[u8; 768]>) -> egui::ColorImage {
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    let Some(src) = (match img {
-        DynamicImage::ImageRgb8(b) => Some(b.as_raw()),
-        _ => None,
-    }) else {
-        // 16-bit or exotic layout: correctness over speed
-        let d = match lut {
-            Some(l) => apply_lut_owned(img.clone(), l),
-            None => img.clone(),
-        };
-        return to_color_image(&d);
+    use rayon::prelude::*;
+
+    let Some(l) = lut else {
+        return to_color_image(img);
     };
-    let mut pixels: Vec<egui::Color32> = Vec::with_capacity(w * h);
-    for p in src.as_chunks::<3>().0 {
-        let (mut r, mut g, mut b) = (p[0], p[1], p[2]);
-        if let Some(l) = lut {
-            r = l[r as usize];
-            g = l[256 + g as usize];
-            b = l[512 + b as usize];
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let (src, ch): (&[u8], usize) = match img {
+        DynamicImage::ImageRgb8(b) => (b.as_raw(), 3),
+        DynamicImage::ImageRgba8(b) => (b.as_raw(), 4),
+        _ => {
+            let d = apply_lut_owned(img.clone(), l);
+            return to_color_image(&d);
         }
-        pixels.push(egui::Color32::from_rgb(r, g, b));
+    };
+    let n = w * h;
+    let mut pixels = vec![egui::Color32::BLACK; n];
+    if n >= PARALLEL_THRESHOLD {
+        pixels
+            .par_chunks_mut(65536)
+            .zip(src.par_chunks(65536 * ch))
+            .for_each(|(dst, s)| {
+                for (d, px) in dst.iter_mut().zip(s.chunks_exact(ch)) {
+                    let r = l[px[0] as usize];
+                    let g = l[256 + px[1] as usize];
+                    let b = l[512 + px[2] as usize];
+                    pixels_write(d, r, g, b, if ch == 4 { px[3] } else { 255 });
+                }
+            });
+    } else {
+        for (d, px) in pixels.iter_mut().zip(src.chunks_exact(ch)) {
+            let r = l[px[0] as usize];
+            let g = l[256 + px[1] as usize];
+            let b = l[512 + px[2] as usize];
+            pixels_write(d, r, g, b, if ch == 4 { px[3] } else { 255 });
+        }
     }
     egui::ColorImage {
         size: [w, h],
@@ -1333,8 +1645,8 @@ fn apply_lut_owned(mut img: DynamicImage, lut: &[u8; 768]) -> DynamicImage {
         }
         DynamicImage::ImageRgba8(r) => {
             for p in r.pixels_mut() {
-                for c in 0..3 {
-                    p.0[c] = m8(p.0[c], c);
+                for (c, ch) in p.0[..3].iter_mut().enumerate() {
+                    *ch = m8(*ch, c);
                 }
             }
         }
@@ -1360,15 +1672,15 @@ fn apply_lut_owned(mut img: DynamicImage, lut: &[u8; 768]) -> DynamicImage {
         }
         DynamicImage::ImageRgb16(r) => {
             for p in r.pixels_mut() {
-                for c in 0..3 {
-                    p.0[c] = m16(p.0[c], c);
+                for (c, ch) in p.0.iter_mut().enumerate() {
+                    *ch = m16(*ch, c);
                 }
             }
         }
         DynamicImage::ImageRgba16(r) => {
             for p in r.pixels_mut() {
-                for c in 0..3 {
-                    p.0[c] = m16(p.0[c], c);
+                for (c, ch) in p.0[..3].iter_mut().enumerate() {
+                    *ch = m16(*ch, c);
                 }
             }
         }
@@ -1483,53 +1795,89 @@ impl App {
         }
     }
 
-    /// Save the current (rot/flip-applied) master to disk, format by extension.
-    fn save_current(&mut self) {
-        let Some(path) = self.current().map(|p| p.to_path_buf()) else { return };
-        let mut src = pixel_cache().lock().ok().and_then(|c| c.get(&path).cloned());
-        if src.is_none() {
-            // a save must not die on a cold/evicted cache: decode on demand
-            src = read_image(&path).ok().map(Arc::new);
+    /// Non-blocking master lookup: returns clipboard or in-memory cached master,
+    /// falling back to fast disk cache (never runs a multi-second RAW decode on
+    /// the UI thread).
+    fn current_master_cached_or_fast(&mut self) -> Option<(Option<PathBuf>, Arc<DynamicImage>)> {
+        if let Some(img) = &self.clipboard_img {
+            return Some((None, Arc::clone(img)));
         }
-        let Some(img) = src else {
-            self.error = Some("nothing loaded".into());
+        let path = self.current()?.to_path_buf();
+        if let Some(hit) = pixel_cache().lock().ok().and_then(|c| c.get(&path).cloned()) {
+            return Some((Some(path), hit));
+        }
+        if is_raw(&path) {
+            if let Some(arc) = load_from_disk_cache(&path) {
+                pixel_cache_put(path.clone(), arc.clone());
+                return Some((Some(path), arc));
+            }
+            self.set_toast("Decoding RAW…");
+            return None;
+        }
+        let arc = read_image(&path).ok().map(Arc::new)?;
+        pixel_cache_put(path.clone(), arc.clone());
+        Some((Some(path), arc))
+    }
+
+    /// Save the current (rot/flip/enh-applied) master to disk, format by extension.
+    fn save_current(&mut self) {
+        if self.clipboard_img.is_some() {
+            self.save_as_dialog_async();
+            return;
+        }
+        let Some(path) = self.current().map(|p| p.to_path_buf()) else { return };
+        let target = save_target(&path);
+        self.save_to_explicit_target(&target);
+    }
+
+    fn save_to_explicit_target(&mut self, target: &Path) {
+        let Some((maybe_src_path, img)) = self.current_master_cached_or_fast() else {
             return;
         };
-        // ponytail: no edit → no clone (53MB copy on a 24MP photo)
         let out = if self.edits() {
             self.bake(&img)
         } else {
             (*img).clone()
         };
-        let target = save_target(&path);
         p2trace(&format!(
             "save: rot={} flip={} enh={} {}x{} -> {}",
-            self.rot, self.flipped, self.enh, out.width(), out.height(), target.display()
+            self.rot,
+            self.flipped,
+            self.enh,
+            out.width(),
+            out.height(),
+            target.display()
         ));
-        match save_image(&out, &target) {
+        match save_image(&out, target) {
             Ok(_) => {
-                if target != path {
-                    // RAW/in-place-unwritable: the rotated copy sits beside the
-                    // original and the session keeps its transform on screen
-                    self.error = Some(format!(
-                        "saved {}",
-                        target.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                    return;
+                if maybe_src_path.as_deref() == Some(target) {
+                    let path = target.to_path_buf();
+                    if is_heavy_cache_format(&path) {
+                        save_to_disk_cache(&path, &out);
+                        save_cache_meta(&path);
+                    } else {
+                        drop_cache_for(&path);
+                    }
+                    let _ = std::fs::remove_file(cache_thumb(&path));
+                    pixel_cache_put(path.clone(), Arc::new(out));
+                    self.master_tex.retain(|(q, _)| q != &path);
+                    self.rot = 0;
+                    self.flipped = false;
+                    self.enh = false;
+                    self.retexture();
+                    self.set_toast("Saved");
+                } else {
+                    let fname = target.file_name().unwrap_or_default().to_string_lossy();
+                    self.set_toast(format!("Saved {fname}"));
+                    if let Some(dir_cur) = self.current().and_then(|p| p.parent()) {
+                        if target.parent() == Some(dir_cur) {
+                            let cur = self.current().map(|p| p.to_path_buf());
+                            if let Some(c) = cur {
+                                self.rescan(&c);
+                            }
+                        }
+                    }
                 }
-                // The file on disk IS what was on screen now: adopt those pixels
-                // as the master and drop the in-session transform — otherwise the
-                // next frame would rotate (and re-enhance) a second time.
-                save_to_disk_cache(&path, &out);
-                save_cache_meta(&path);
-                let _ = std::fs::remove_file(cache_thumb(&path)); // strip re-thumbs rotated
-                pixel_cache_put(path.clone(), Arc::new(out));
-                self.master_tex.retain(|(q, _)| q != &path);
-                self.rot = 0;
-                self.flipped = false;
-                self.enh = false;
-                self.retexture();
-                self.error = Some("saved".into());
             }
             Err(e) => {
                 p2trace(&format!("save failed: {e}"));
@@ -1541,55 +1889,297 @@ impl App {
     /// Resize the master in place (factor <1 shrinks), save, refresh cache.
     fn resize_master(&mut self, factor: f32) {
         let Some(path) = self.current().map(|p| p.to_path_buf()) else { return };
-        let Some(img) = pixel_cache().lock().ok().and_then(|c| c.get(&path).cloned()) else { return };
-        let w = (img.width() as f32 * factor) as u32;
-        let h = (img.height() as f32 * factor) as u32;
+        let Some(img) = pixel_cache().lock().ok().and_then(|c| c.get(&path).cloned()) else {
+            return;
+        };
+        let w = ((img.width() as f32 * factor).round() as u32).max(1);
+        let h = ((img.height() as f32 * factor).round() as u32).max(1);
         let img = Arc::new(img.resize(w, h, image::imageops::FilterType::Lanczos3));
         pixel_cache_put(path.clone(), img.clone());
-        self.master_tex.retain(|(q, _)| q != &path); // texture cache: stale now
-        match img.save(&path) {
+        self.master_tex.retain(|(q, _)| q != &path);
+        match save_image(&img, &path) {
             Ok(_) => {
+                drop_cache_for(&path);
                 self.retexture();
-                self.error = Some(format!("resized to {}×{}", w, h));
+                self.set_toast(format!("Resized to {w}×{h}"));
             }
             Err(e) => self.error = Some(format!("resize failed: {e}")),
         }
     }
 
-    /// Step one frame of a multi-frame image; re-decodes from the master.
-    fn next_frame(&mut self, dir: i64) {
-        let Some(path) = self.current().map(|p| p.to_path_buf()) else { return };
-        let Some(_master) = pixel_cache().lock().ok().and_then(|c| c.get(&path).cloned()) else { return };
-        // ponytail: `image` crate decodes only the first GIF frame; real
-        // multi-frame needs the `gif` decoder — counts frames via seek loop
-        let frames = count_frames(&path);
-        if frames < 2 {
+    /// Step one frame of an animated image; pauses auto-play when stepping manually.
+    fn anim_step(&mut self, dir: i64) {
+        let edits = self.edits();
+        let next_tex = {
+            let Some(anim) = &mut self.anim else { return };
+            if anim.frames.len() < 2 {
+                return;
+            }
+            anim.playing = false;
+            let len = anim.frames.len() as i64;
+            anim.current = (anim.current as i64 + dir).rem_euclid(len) as usize;
+            let idx = anim.current;
+            let tex = (!edits).then(|| anim.frames[idx].tex.clone());
+            (idx, tex)
+        };
+        self.frame = next_tex.0;
+        if let Some(tex) = next_tex.1 {
+            self.tex = Some(tex);
+            self.fade = None;
+            self.prev_tex = None;
+        } else {
+            self.retexture();
+        }
+    }
+
+    fn toggle_anim_play(&mut self) {
+        let msg = if let Some(anim) = &mut self.anim {
+            if anim.frames.len() >= 2 {
+                anim.playing = !anim.playing;
+                anim.next_at = Instant::now() + anim.frames[anim.current].delay;
+                Some(if anim.playing { "Playing" } else { "Paused" })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(m) = msg {
+            self.set_toast(m);
+        }
+    }
+
+    fn open_file_dialog_async(&mut self) {
+        if self.dialog_open {
             return;
         }
-        self.frame = (self.frame as i64 + dir).rem_euclid(frames) as usize;
-        self.retexture();
+        self.dialog_open = true;
+        let init_dir = self
+            .current()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let tx = self.dialog_tx.clone();
+        std::thread::spawn(move || {
+            let res = win32::open_file_dialog(init_dir.as_deref());
+            let _ = tx.send(DialogResult::Open(res));
+        });
+    }
+
+    fn save_as_dialog_async(&mut self) {
+        if self.dialog_open {
+            return;
+        }
+        if self.tex.is_none() {
+            return;
+        }
+        let suggested = if let Some(p) = self.current() {
+            if is_raw(p) {
+                let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+                p.with_file_name(format!("{stem}.jpg"))
+            } else {
+                p.to_path_buf()
+            }
+        } else {
+            PathBuf::from("clipboard.png")
+        };
+        self.dialog_open = true;
+        let tx = self.dialog_tx.clone();
+        std::thread::spawn(move || {
+            let res = win32::save_file_dialog(&suggested);
+            let _ = tx.send(DialogResult::SaveAs(res));
+        });
+    }
+
+    fn copy_image_to_clipboard(&mut self) {
+        let Some((maybe_path, img)) = self.current_master_cached_or_fast() else {
+            return;
+        };
+        let cimg = if self.edits() {
+            let lut = self.enh.then(|| match &maybe_path {
+                Some(p) => enhance_lut_for(p, &img),
+                None => enhance_lut(&img),
+            });
+            bake_color_lut(&img, self.rot, self.flipped, lut.as_ref())
+        } else {
+            to_color_image(&img)
+        };
+        let mut rgba = Vec::with_capacity(cimg.pixels.len() * 4);
+        for px in &cimg.pixels {
+            rgba.extend_from_slice(&px.to_srgba_unmultiplied());
+        }
+        match arboard::Clipboard::new() {
+            Ok(mut cb) => {
+                let data = arboard::ImageData {
+                    width: cimg.size[0],
+                    height: cimg.size[1],
+                    bytes: std::borrow::Cow::Owned(rgba),
+                };
+                match cb.set_image(data) {
+                    Ok(_) => self.set_toast("Copied image"),
+                    Err(e) => self.error = Some(format!("clipboard failed: {e}")),
+                }
+            }
+            Err(e) => self.error = Some(format!("clipboard failed: {e}")),
+        }
+    }
+
+    fn copy_path_to_clipboard(&mut self) {
+        let Some(p) = self.current() else { return };
+        let s = p.to_string_lossy().to_string();
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if cb.set_text(s).is_ok() {
+                self.set_toast("Copied path");
+            }
+        }
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        let Ok(mut cb) = arboard::Clipboard::new() else { return };
+        if let Ok(txt) = cb.get_text() {
+            let trimmed = txt.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                let p = Path::new(trimmed);
+                if p.is_file() && is_image(p) {
+                    self.open(trimmed);
+                    return;
+                }
+            }
+        }
+        if let Ok(img_data) = cb.get_image() {
+            if let Some(rgba) = image::RgbaImage::from_raw(
+                img_data.width as u32,
+                img_data.height as u32,
+                img_data.bytes.into_owned(),
+            ) {
+                let dyn_img = Arc::new(DynamicImage::ImageRgba8(rgba));
+                self.reset_photo_state();
+                self.error = None;
+                self.decoding = None;
+                self.exif = None;
+                self.info_size = 0;
+                self.clipboard_img = Some(Arc::clone(&dyn_img));
+                if !self.zoom.locked {
+                    self.set_mode(ZoomMode::Fit);
+                }
+                if let Some(ctx) = self.ctx() {
+                    let cimg = to_color_image(&dyn_img);
+                    self.prev_tex = self.tex.take();
+                    self.tex = Some(ctx.load_texture("clipboard", cimg, master_tex_opts()));
+                    self.fade = Some(Instant::now());
+                }
+                self.set_toast("Pasted clipboard image");
+            }
+        }
+    }
+
+    fn confirm_and_delete_current(&mut self) {
+        let Some(path) = self.confirm_delete.take() else { return };
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        if let Err(e) = win32::move_to_recycle_bin(&path) {
+            self.error = Some(e);
+            return;
+        }
+        drop_cache_for(&path);
+        self.thumbs.remove(&path);
+        self.queued_tiles.remove(&path);
+        self.inflight_tiles.remove(&path);
+        self.prefetching.remove(&path);
+        self.master_tex.retain(|(q, _)| q != &path);
+        if let Ok(mut pc) = pixel_cache().lock() {
+            pc.remove(&path);
+        }
+        if let Ok(mut lc) = lut_cache().lock() {
+            lc.retain(|(q, _)| q != &path);
+        }
+        if let Some(pos) = self.folder.iter().position(|p| p == &path) {
+            self.folder.remove(pos);
+            if self.folder.is_empty() {
+                self.index = 0;
+                self.tex = None;
+                self.prev_tex = None;
+                self.fade = None;
+                self.decoding = None;
+                self.exif = None;
+                self.anim = None;
+                self.slideshow = None;
+                self.info_size = 0;
+            } else {
+                self.index = next_index_after_delete(pos, self.folder.len());
+                self.show_current();
+            }
+        }
+        self.set_toast(format!("Moved {name} to Recycle Bin"));
+    }
+
+    fn sync_title(&mut self, ctx: &egui::Context) {
+        let want = if self.clipboard_img.is_some() {
+            "Clipboard — picoSun2".to_string()
+        } else if let Some(p) = self.current() {
+            format!(
+                "{} — picoSun2",
+                p.file_name().unwrap_or_default().to_string_lossy()
+            )
+        } else {
+            "picoSun2".to_string()
+        };
+        if want != self.last_title {
+            self.last_title = want.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(want));
+        }
     }
 
     /// Rebuild the current texture from the cached master: rot/flip → enhance.
     fn retexture(&mut self) {
         let t0 = std::time::Instant::now();
-        let Some(path) = self.current().map(|p| p.to_path_buf()) else { return };
-        let mut src = pixel_cache().lock().ok().and_then(|c| c.get(&path).cloned());
-        if src.is_none() {
-            // cache miss (evicted, or the master never landed): the disk-cache
-            // PNG is ~150ms, so a rotate still happens instead of silently
-            // doing nothing. ponytail: one decode per rotate, not per frame.
-            p2trace(&format!("retexture: pixel-cache miss for {}", path.display()));
-            src = read_image(&path).ok().map(Arc::new);
+        if let Some(anim) = &self.anim {
+            if anim.frames.len() >= 2 && self.edits() {
+                if let Some(fr) = anim.frames.get(anim.current) {
+                    let rgba = image::RgbaImage::from_raw(
+                        fr.raw.size[0] as u32,
+                        fr.raw.size[1] as u32,
+                        fr.raw.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect(),
+                    );
+                    if let Some(r) = rgba {
+                        let dyn_fr = DynamicImage::ImageRgba8(r);
+                        let lut = self.enh.then(|| enhance_lut(&dyn_fr));
+                        let cimg = bake_color_lut(&dyn_fr, self.rot, self.flipped, lut.as_ref());
+                        if let Some(ctx) = self.ctx() {
+                            self.tex = Some(ctx.load_texture(
+                                format!("{}#f{}", anim.path.display(), anim.current),
+                                cimg,
+                                master_tex_opts(),
+                            ));
+                            self.fade = None;
+                            self.prev_tex = None;
+                        }
+                    }
+                }
+                return;
+            } else if anim.frames.len() >= 2 && !self.edits() {
+                if let Some(fr) = anim.frames.get(anim.current) {
+                    self.tex = Some(fr.tex.clone());
+                    self.fade = None;
+                    self.prev_tex = None;
+                }
+                return;
+            }
         }
-        let Some(master) = src else {
-            p2trace(&format!("retexture: no pixels for {}", path.display()));
+
+        let Some((maybe_path, master)) = self.current_master_cached_or_fast() else {
             return;
         };
-        // Display path: rot/flip/enhance in ONE pass into a ColorImage. Only
-        // the save path pays for a full DynamicImage bake.
+        let label = maybe_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "clipboard".to_string());
         let cimg = if self.edits() {
-            let lut = self.enh.then(|| enhance_lut_for(&path, &master));
+            let lut = self.enh.then(|| match &maybe_path {
+                Some(p) => enhance_lut_for(p, &master),
+                None => enhance_lut(&master),
+            });
             bake_color_lut(&master, self.rot, self.flipped, lut.as_ref())
         } else {
             to_color_image(&master)
@@ -1605,308 +2195,406 @@ impl App {
             t0.elapsed().as_millis()
         ));
         if let Some(ctx) = self.ctx() {
-            self.tex = Some(ctx.load_texture(path.display().to_string(), cimg, Default::default()));
+            self.tex = Some(ctx.load_texture(label, cimg, master_tex_opts()));
             self.fade = None;
             self.prev_tex = None;
         }
     }
 
     fn ctx(&self) -> Option<egui::Context> {
-        // ponytail: egui has no stored Context on App; update() passes it in.
-        // We stash the latest on first update instead.
         self.last_ctx.clone()
     }
+}
 
-    /// Read one pixel of the current master (u,v in 0..1 view space).
-    fn pixel_at(&self, _id: egui::TextureId, u: f32, v: f32) -> Option<[u8; 3]> {
-        // the on-screen photo is `current`; `decoding` is the in-flight
-        // master (None once it lands), so keying off it made the picker go
-        // blind right after a photo arrived.
-        let path = self.current()?.to_path_buf();
-        let cache = pixel_cache().lock().ok()?;
-        let img = cache.get(&path)?;
-        // read the RGB source directly — `to_rgba8()` here allocated a 71MB
-        // buffer to look at ONE pixel.
-        let (w, h) = (img.width(), img.height());
-        let (x, y) = display_to_src(u, v, self.rot, self.flipped, w, h);
-        let p = match img.as_ref() {
-            DynamicImage::ImageRgb8(rgb) => rgb.get_pixel(x, y).0,
-            DynamicImage::ImageRgba8(rgba) => {
-                let p = rgba.get_pixel(x, y).0;
-                [p[0], p[1], p[2]]
-            }
-            other => {
-                let p = other.to_rgba8().get_pixel(x, y).0;
-                [p[0], p[1], p[2]]
-            }
-        };
-        Some(p)
+fn format_bytes(bytes: u64) -> String {
+    if bytes > 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else {
+        format!("{} KB", bytes / 1024)
+    }
+}
+
+fn next_index_after_delete(old_index: usize, new_len: usize) -> usize {
+    if new_len == 0 {
+        0
+    } else {
+        old_index.min(new_len - 1)
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.last_ctx = Some(ctx.clone()); // retexture() needs it between frames
+        self.last_ctx = Some(ctx.clone());
         self.poll_decode(ctx);
+        self.sync_title(ctx);
 
-        // fade finished → drop the old photo (otherwise repaint runs forever)
+        let now = Instant::now();
         if let Some(t) = self.fade {
             if t.elapsed().as_secs_f32() >= FADE {
                 self.fade = None;
                 self.prev_tex = None;
             }
         }
+        if self.toast.as_ref().is_some_and(|(_, t)| t.elapsed() >= TOAST_TTL) {
+            self.toast = None;
+        }
+
+        // Animated GIF/WebP/APNG tick
+        let edits = self.edits();
+        let mut anim_rebake = false;
+        let mut anim_tex: Option<(usize, Option<egui::TextureHandle>)> = None;
+        if let Some(anim) = &mut self.anim {
+            if anim.playing && anim.frames.len() >= 2 {
+                if now >= anim.next_at {
+                    anim.current = (anim.current + 1) % anim.frames.len();
+                    anim.next_at = now + anim.frames[anim.current].delay;
+                    let idx = anim.current;
+                    let tex = (!edits).then(|| anim.frames[idx].tex.clone());
+                    anim_tex = Some((idx, tex));
+                    if edits {
+                        anim_rebake = true;
+                    }
+                }
+                let wait = anim.next_at.saturating_duration_since(Instant::now());
+                ctx.request_repaint_after(wait.clamp(Duration::from_millis(8), Duration::from_millis(250)));
+            }
+        }
+        if let Some((idx, tex)) = anim_tex {
+            self.frame = idx;
+            if let Some(t) = tex {
+                self.tex = Some(t);
+                self.fade = None;
+                self.prev_tex = None;
+            }
+        }
+        if anim_rebake {
+            self.retexture();
+        }
+
+        // Slideshow timer
+        if let Some(next_at) = self.slideshow {
+            if self.folder.len() < 2 || self.confirm_delete.is_some() || self.dialog_open {
+                self.slideshow = None;
+            } else if now >= next_at {
+                self.index = (self.index + 1) % self.folder.len();
+                self.show_current();
+                self.slideshow = Some(Instant::now() + SLIDESHOW_INTERVAL);
+            } else {
+                let wait = next_at.saturating_duration_since(now);
+                ctx.request_repaint_after(wait.min(Duration::from_millis(120)));
+            }
+        }
 
         // settle: wheel quiet → decode the master for wherever we landed.
-        // Steps already moved per-notch on cached tiles; exactly one master.
         if self.banked != 0 && self.last_notch.elapsed() >= SETTLE {
             self.banked = 0;
             self.settle_master();
         }
 
-        // input: fullscreen / pages / zoom / pan
-        if ctx.input(|i| (i.key_pressed(egui::Key::F) && !i.modifiers.shift) || i.key_pressed(egui::Key::F11)) {
-            let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
-        }
-        // Esc: close the menu first, else leave fullscreen, else fit, else
-        // close (old parity: "leave fullscreen, or close when already fitted")
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.menu_at.take().is_some() {
-                // menu closed, nothing else
-            } else {
-                let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                if fs {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                } else if !self.is_fitted() {
-                    self.set_mode(ZoomMode::Fit);
-                } else {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        // Delete confirmation modal blocks background shortcuts until answered
+        if self.confirm_delete.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Y)) {
+                self.confirm_and_delete_current();
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::N)) {
+                self.confirm_delete = None;
+            }
+        } else {
+            // File & clipboard shortcuts
+            if ctx.input(|i| i.key_pressed(egui::Key::O) && i.modifiers.ctrl) {
+                self.open_file_dialog_async();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::S) && i.modifiers.ctrl && i.modifiers.shift) {
+                self.save_as_dialog_async();
+            } else if ctx.input(|i| i.key_pressed(egui::Key::S) && i.modifiers.ctrl) {
+                self.save_current();
+            } else if ctx.input(|i| i.key_pressed(egui::Key::S) && !i.modifiers.ctrl && !i.modifiers.shift) {
+                if self.slideshow.is_some() {
+                    self.slideshow = None;
+                    self.set_toast("Slideshow stopped");
+                } else if self.folder.len() >= 2 {
+                    self.slideshow = Some(Instant::now() + SLIDESHOW_INTERVAL);
+                    self.set_toast("Slideshow started (S to stop)");
                 }
             }
-        }
-
-        // Lock Zoom (L): a landing keeps the user's scale (session rule)
-        if ctx.input(|i| i.key_pressed(egui::Key::L)) {
-            self.zoom.locked = !self.zoom.locked;
-        }
-        // rotate (R / Shift+R): re-render the master transformed, same path
-        // as the old viewer's non-destructive edits. Flip moved to Ctrl+H.
-        if ctx.input(|i| i.key_pressed(egui::Key::R) && !i.modifiers.ctrl) {
-            let shift = ctx.input(|i| i.modifiers.shift);
-            self.rot = if shift {
-                (self.rot + 3) % 4
-            } else {
-                (self.rot + 1) % 4
-            };
-            p2trace(&format!("key R -> rot={} src={}", self.rot, self.current().map(|q| q.display().to_string()).unwrap_or_default()));
-            self.retexture();
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::H) && i.modifiers.ctrl) {
-            self.flipped = !self.flipped;
-            self.retexture();
-        }
-        // E: auto-enhance (sun chip), same non-destructive pipeline as rotate
-        if ctx.input(|i| i.key_pressed(egui::Key::E) && !i.modifiers.ctrl) {
-            self.enh = !self.enh;
-            p2trace(&format!("key E -> enh={}", self.enh));
-            self.retexture();
-        }
-        // one-shot view modes (old nav parity): 0 fit / 1 actual / W width /
-        // H height / Shift+F fill / + − anchored zoom
-        if ctx.input(|i| i.key_pressed(egui::Key::Num0)) {
-            self.set_mode(ZoomMode::Fit);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
-            self.set_mode(ZoomMode::Actual);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::W) && !i.modifiers.ctrl) {
-            self.set_mode(ZoomMode::Width);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::H) && !i.modifiers.ctrl) {
-            self.set_mode(ZoomMode::Height);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::F) && i.modifiers.shift) {
-            self.set_mode(ZoomMode::Fill);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::T) && i.modifiers.ctrl) {
-            self.strip_on = !self.strip_on; // Ctrl+T toggles the strip
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Equals)) {
-            self.zoom_key(self.photo_area(ui_rect(ctx)), 1.0, ctx.input(|i| i.pointer.latest_pos()));
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Minus)) {
-            self.zoom_key(self.photo_area(ui_rect(ctx)), -1.0, ctx.input(|i| i.pointer.latest_pos()));
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
-            self.step(1);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
-            self.step(1);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::PageUp)) {
-            self.step(-1);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Backspace)) {
-            self.step(-1);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Home))
-            && !self.folder.is_empty() {
-                self.index = 0;
-                self.show_current();
+            if ctx.input(|i| i.key_pressed(egui::Key::C) && i.modifiers.ctrl && i.modifiers.shift) {
+                self.copy_path_to_clipboard();
+            } else if ctx.input(|i| i.key_pressed(egui::Key::C) && i.modifiers.ctrl) {
+                self.copy_image_to_clipboard();
             }
-        if ctx.input(|i| i.key_pressed(egui::Key::End)) {
-            let n = self.folder.len();
-            if n > 0 {
-                self.index = n - 1;
-                self.show_current();
+            if ctx.input(|i| i.key_pressed(egui::Key::V) && i.modifiers.ctrl) {
+                self.paste_from_clipboard();
             }
-        }
-
-        // wheel: ON the photo → anchored zoom; over the letterbox, the bottom
-        // bar or the strip → page (old viewer rule; strip claims the wheel
-        // only once hovered). Ctrl+wheel zooms too (egui's Event::Zoom).
-        let area = self.photo_area(ui_rect(ctx));
-        let img_size = self.tex.as_ref().map(|t| t.size_vec2());
-        let photo_rect = img_size.map(|s| fit_rect(area, s, &self.zoom));
-        let (wheel_y, pos, strip_hot, drag_delta) =
-            ctx.input(|i| (i.smooth_scroll_delta.y, i.pointer.latest_pos(), self.strip_hover, i.pointer.delta()));
-        let on_photo = pos.is_some_and(|p| {
-            // the floating buttons sit over the photo — clicking them is never
-            // a click on the photo
-            photo_rect.is_some_and(|r| r.contains(p)) && !chips_rect(ui_rect(ctx)).contains(p)
-        });
-        let ctrl_zoom = ctx.input(|i| i.zoom_delta());
-        if ctrl_zoom != 1.0 {
-            if let Some(size) = img_size {
-                // one event per notch (no frame smoothing): direction is enough
-                let f = if ctrl_zoom > 1.0 { 1.15 } else { 1.0 / 1.15 };
-                let pt = if on_photo { pos.unwrap() } else { area.center() };
-                zoom_step(&mut self.zoom, area, size, f, pt);
-            }
-        }
-        if wheel_y != 0.0 {
-            if strip_hot || !on_photo {
-                // egui smooths one wheel notch (~40pt) across ~10 frames, so
-                // stepping per frame jumped ~10 photos. Accumulate, step/notch.
-                self.wheel_points += wheel_y;
-                let notch = NOTCH;
-                while self.wheel_points <= -notch {
-                    self.wheel_points += notch;
-                    self.wheel(1);
-                }
-                while self.wheel_points >= notch {
-                    self.wheel_points -= notch;
-                    self.wheel(-1);
-                }
-            } else {
-                // zoom: same smoothing rule as the strip — egui spreads one
-                // notch over ~10 frames; accumulate, one step per notch.
-                self.wheel_points += wheel_y;
-                while self.wheel_points.abs() >= NOTCH {
-                    let up = self.wheel_points > 0.0;
-                    self.wheel_points = if up { self.wheel_points - NOTCH } else { self.wheel_points + NOTCH };
-                    let f = if up { 1.15 } else { 1.0 / 1.15 };
-                    if let (Some(s), Some(pt)) = (img_size, pos) {
-                        zoom_step(&mut self.zoom, area, s, f, pt);
+            if ctx.input(|i| i.key_pressed(egui::Key::E) && i.modifiers.ctrl) {
+                if let Some(p) = self.current() {
+                    if let Err(e) = win32::reveal_in_explorer(p) {
+                        self.error = Some(e);
                     }
                 }
             }
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-            self.step(1);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-            self.step(-1);
-        }
-        // drag pan (clamped per-axis like the old viewer; drag distance also
-        // suppresses the click-to-toggle that follows a real drag)
-        if ctx.input(|i| i.pointer.primary_down()) {
-            self.zoom.offset += drag_delta;
-            self.drag_accum += drag_delta.length();
-            if let Some(s) = img_size {
-                clamp_view(&mut self.zoom, area, s);
-            }
-        }
-
-        // drag & drop a photo → open it (session: resolve_target semantics)
-        if ctx.input(|i| !i.raw.dropped_files.is_empty()) {
-            if let Some(f) = ctx.input(|i| i.raw.dropped_files.clone()).first() {
-                if let Some(p) = &f.path {
-                    self.open(&p.to_string_lossy());
+            if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+                if let Some(p) = self.current().map(|p| p.to_path_buf()) {
+                    self.slideshow = None;
+                    self.confirm_delete = Some(p);
                 }
             }
-        }
+            if ctx.input(|i| i.key_pressed(egui::Key::I) && !i.modifiers.ctrl) {
+                self.show_info = !self.show_info;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::P) && !i.modifiers.ctrl) {
+                self.toggle_anim_play();
+            }
 
-        // frame navigation for multi-frame images (GIF/WebP/APNG): . / , keys
-        if ctx.input(|i| i.key_pressed(egui::Key::Period)) {
-            self.next_frame(1);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Comma)) {
-            self.frame = self.frame.saturating_sub(1);
-            self.retexture();
-        }
+            // Fullscreen
+            if ctx.input(|i| (i.key_pressed(egui::Key::F) && !i.modifiers.shift && !i.modifiers.ctrl) || i.key_pressed(egui::Key::F11)) {
+                let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+            }
+            // Esc: close menu → stop slideshow → leave fullscreen → fit → close window
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if self.menu_at.take().is_some() {
+                    // menu closed
+                } else if self.slideshow.take().is_some() {
+                    self.set_toast("Slideshow stopped");
+                } else {
+                    let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                    if fs {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    } else if !self.is_fitted() {
+                        self.set_mode(ZoomMode::Fit);
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
 
-        // Ctrl+S: save the current view (rot/flip applied) back to disk
-        if ctx.input(|i| i.key_pressed(egui::Key::S) && i.modifiers.ctrl) {
-            self.save_current();
-        }
-        // Ctrl+R: resize dialog is a clipboard-free inline prompt: Ctrl+Shift+R
-        // resizes the master to 50% and saves (session: resize-on-save, lazy)
-        if ctx.input(|i| i.key_pressed(egui::Key::R) && i.modifiers.ctrl && i.modifiers.shift) {
-            self.resize_master(0.5);
-        }
+            if ctx.input(|i| i.key_pressed(egui::Key::L) && !i.modifiers.ctrl) {
+                self.zoom.locked = !self.zoom.locked;
+                self.set_toast(if self.zoom.locked { "Zoom locked" } else { "Zoom unlocked" });
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::R) && !i.modifiers.ctrl) {
+                let shift = ctx.input(|i| i.modifiers.shift);
+                self.rot = if shift {
+                    (self.rot + 3) % 4
+                } else {
+                    (self.rot + 1) % 4
+                };
+                p2trace(&format!("key R -> rot={} src={}", self.rot, self.current().map(|q| q.display().to_string()).unwrap_or_default()));
+                self.retexture();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::H) && i.modifiers.ctrl) {
+                self.flipped = !self.flipped;
+                self.retexture();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::E) && !i.modifiers.ctrl) {
+                self.enh = !self.enh;
+                p2trace(&format!("key E -> enh={}", self.enh));
+                self.retexture();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Num0) && !i.modifiers.ctrl) {
+                self.set_mode(ZoomMode::Fit);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Num1) && !i.modifiers.ctrl) {
+                self.set_mode(ZoomMode::Actual);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::W) && !i.modifiers.ctrl) {
+                self.set_mode(ZoomMode::Width);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::H) && !i.modifiers.ctrl) {
+                self.set_mode(ZoomMode::Height);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::F) && i.modifiers.shift && !i.modifiers.ctrl) {
+                self.set_mode(ZoomMode::Fill);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::T) && i.modifiers.ctrl) {
+                self.strip_on = !self.strip_on;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Equals)) {
+                self.zoom_key(self.photo_area(ui_rect(ctx)), 1.0, ctx.input(|i| i.pointer.latest_pos()));
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Minus)) {
+                self.zoom_key(self.photo_area(ui_rect(ctx)), -1.0, ctx.input(|i| i.pointer.latest_pos()));
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+                self.slideshow = None;
+                self.step(1);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
+                self.slideshow = None;
+                self.step(1);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::PageUp)) {
+                self.slideshow = None;
+                self.step(-1);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Backspace)) {
+                self.slideshow = None;
+                self.step(-1);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Home)) && !self.folder.is_empty() {
+                self.slideshow = None;
+                self.index = 0;
+                self.show_current();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::End)) {
+                let n = self.folder.len();
+                if n > 0 {
+                    self.slideshow = None;
+                    self.index = n - 1;
+                    self.show_current();
+                }
+            }
 
-        // Color Picker: K arms it, next click copies the pixel color
-        if ctx.input(|i| i.key_pressed(egui::Key::K)) {
-            self.pick_mode = !self.pick_mode;
-        }
-        let pick_armed = self.pick_mode; // click below must not also toggle fit
-        if self.pick_mode {
-            if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
-                if ctx.input(|i| i.pointer.primary_clicked()) {
-                    if let Some(tex) = &self.tex {
-                        let area = self.photo_area(ui_rect(ctx));
-                        let rect = fit_rect(area, tex.size_vec2(), &self.zoom);
-                        if rect.contains(pos) {
-                            // map window point → texture pixel
-                            let u = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                            let v = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
-                            if let Some(px) = self.pixel_at(tex.id(), u, v) {
-                                let hex = format!("#{:02X}{:02X}{:02X}", px[0], px[1], px[2]);
-                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                    let _ = cb.set_text(&hex);
+            let screen = ui_rect(ctx);
+            let area = self.photo_area(screen);
+            let img_size = self.tex.as_ref().map(|t| t.size_vec2());
+            let photo_rect = img_size.map(|s| fit_rect(area, s, &self.zoom));
+            let (wheel_y, pos, strip_hot, drag_delta) = ctx.input(|i| {
+                (
+                    i.smooth_scroll_delta.y,
+                    i.pointer.latest_pos(),
+                    self.strip_hover,
+                    i.pointer.delta(),
+                )
+            });
+            let (left_nav, right_nav) = edge_nav_rects(area);
+            let over_nav = self.folder.len() > 1
+                && area.width() > 240.0
+                && area.height() > 120.0
+                && pos.is_some_and(|p| {
+                    (self.index > 0 && left_nav.contains(p))
+                        || (self.index + 1 < self.folder.len() && right_nav.contains(p))
+                });
+            let on_photo = pos.is_some_and(|p| {
+                photo_rect.is_some_and(|r| r.contains(p))
+                    && !chips_rect(screen).contains(p)
+                    && !over_nav
+            });
+            let ctrl_zoom = ctx.input(|i| i.zoom_delta());
+            if ctrl_zoom != 1.0 {
+                if let Some(size) = img_size {
+                    let f = if ctrl_zoom > 1.0 { 1.15 } else { 1.0 / 1.15 };
+                    let pt = pos.filter(|_| on_photo).unwrap_or_else(|| area.center());
+                    zoom_step(&mut self.zoom, area, size, f, pt);
+                }
+            }
+            if wheel_y != 0.0 {
+                if strip_hot || !on_photo {
+                    self.slideshow = None;
+                    self.wheel_points += wheel_y;
+                    let notch = NOTCH;
+                    while self.wheel_points <= -notch {
+                        self.wheel_points += notch;
+                        self.wheel(1);
+                    }
+                    while self.wheel_points >= notch {
+                        self.wheel_points -= notch;
+                        self.wheel(-1);
+                    }
+                } else {
+                    self.wheel_points += wheel_y;
+                    while self.wheel_points.abs() >= NOTCH {
+                        let up = self.wheel_points > 0.0;
+                        self.wheel_points = if up {
+                            self.wheel_points - NOTCH
+                        } else {
+                            self.wheel_points + NOTCH
+                        };
+                        let f = if up { 1.15 } else { 1.0 / 1.15 };
+                        if let (Some(s), Some(pt)) = (img_size, pos) {
+                            zoom_step(&mut self.zoom, area, s, f, pt);
+                        }
+                    }
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                self.slideshow = None;
+                self.step(1);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                self.slideshow = None;
+                self.step(-1);
+            }
+            if ctx.input(|i| i.pointer.primary_down()) && !over_nav {
+                self.zoom.offset += drag_delta;
+                self.drag_accum += drag_delta.length();
+                if let Some(s) = img_size {
+                    clamp_view(&mut self.zoom, area, s);
+                }
+            }
+
+            // drag & drop a photo → open it
+            if ctx.input(|i| !i.raw.dropped_files.is_empty()) {
+                if let Some(f) = ctx.input(|i| i.raw.dropped_files.clone()).first() {
+                    if let Some(p) = &f.path {
+                        self.open(&p.to_string_lossy());
+                    }
+                }
+            }
+
+            // frame navigation for animated images: . / , keys
+            if ctx.input(|i| i.key_pressed(egui::Key::Period)) {
+                self.anim_step(1);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Comma)) {
+                self.anim_step(-1);
+            }
+
+            if ctx.input(|i| i.key_pressed(egui::Key::R) && i.modifiers.ctrl && i.modifiers.shift) {
+                self.resize_master(0.5);
+            }
+
+            // Color Picker: K arms it, next click copies the pixel color
+            if ctx.input(|i| i.key_pressed(egui::Key::K) && !i.modifiers.ctrl) {
+                self.pick_mode = !self.pick_mode;
+                self.set_toast(if self.pick_mode { "Color picker armed — click photo" } else { "Color picker off" });
+            }
+            let pick_armed = self.pick_mode;
+            if self.pick_mode {
+                if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+                    if ctx.input(|i| i.pointer.primary_clicked()) {
+                        if let Some(tex) = &self.tex {
+                            let rect = fit_rect(area, tex.size_vec2(), &self.zoom);
+                            if rect.contains(pos) {
+                                let u = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                                let v = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                                if let Some(px) = self.peek_pixel_cached(u, v) {
+                                    let hex = format!("#{:02X}{:02X}{:02X}", px[0], px[1], px[2]);
+                                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                                        let _ = cb.set_text(&hex);
+                                    }
+                                    self.set_toast(format!("Copied {hex}"));
+                                    self.pick_mode = false;
                                 }
-                                self.error = Some(format!("copied {}", hex)); // reuse the status line
-                                self.pick_mode = false;
                             }
                         }
                     }
                 }
             }
-        }
 
-        // click on the photo: toggle fit ↔ 100%. Double-click leaves
-        // fullscreen wherever it lands — the photo or the empty space around
-        // it; windowed, a double-click on the photo toggles fit as before.
-        let dbl = ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
-        let clicked = ctx.input(|i| i.pointer.primary_clicked());
-        if (dbl || clicked) && self.menu_at.is_none() {
-            let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            let tiny_drag = self.drag_accum < 3.0;
-            self.drag_accum = 0.0;
-            let on = on_photo && !strip_hot; // a strip tile click opens, never toggles
-            if dbl && fs {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            } else if on && tiny_drag && !pick_armed {
-                self.toggle_fit();
+            // click on the photo: toggle fit ↔ 100%; double-click leaves fullscreen.
+            let dbl = ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+            let clicked = ctx.input(|i| i.pointer.primary_clicked());
+            if (dbl || clicked) && self.menu_at.is_none() {
+                let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                let tiny_drag = self.drag_accum < 3.0;
+                self.drag_accum = 0.0;
+                let on = on_photo && !strip_hot;
+                if dbl && fs {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                } else if on && tiny_drag && !pick_armed {
+                    self.toggle_fit();
+                }
             }
-        }
 
-        // middle-click on the photo: toggle fullscreen ↔ windowed
-        if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Middle)) && on_photo {
-            let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+            // middle-click on the photo: toggle fullscreen ↔ windowed
+            if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Middle)) && on_photo {
+                let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+            }
+
+            if ctx.input(|i| i.pointer.secondary_clicked()) {
+                self.menu_at = ctx.input(|i| i.pointer.hover_pos());
+            }
         }
 
         // the whole window is one layer: photo floats, desktop shows through
@@ -1914,10 +2602,7 @@ impl eframe::App for App {
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| self.paint(ui));
 
-        // right-click context menu (old viewer: the only menu while fullscreen)
-        if ctx.input(|i| i.pointer.secondary_clicked()) {
-            self.menu_at = ctx.input(|i| i.pointer.hover_pos());
-        }
+        // right-click context menu
         if let Some(mp) = self.menu_at {
             let mut close = false;
             let rect = egui::Area::new(egui::Id::new("p2_ctx_menu"))
@@ -1933,11 +2618,42 @@ impl eframe::App for App {
                                 }
                             };
                         }
+                        item!("Open file...\tCtrl+O", self.open_file_dialog_async());
+                        if let Some(p) = self.current().map(|q| q.to_path_buf()) {
+                            item!("Reveal in Explorer\tCtrl+E", {
+                                if let Err(e) = win32::reveal_in_explorer(&p) {
+                                    self.error = Some(e);
+                                }
+                            });
+                        }
+                        ui.separator();
                         item!("Previous photo\t\u{2190}", self.step(-1));
                         item!("Next photo\t\u{2192}", self.step(1));
+                        if self.folder.len() >= 2 {
+                            let ss_label = if self.slideshow.is_some() {
+                                "Stop slideshow\tS"
+                            } else {
+                                "Start slideshow\tS"
+                            };
+                            item!(ss_label, {
+                                if self.slideshow.is_some() {
+                                    self.slideshow = None;
+                                    self.set_toast("Slideshow stopped");
+                                } else {
+                                    self.slideshow = Some(Instant::now() + SLIDESHOW_INTERVAL);
+                                    self.set_toast("Slideshow started");
+                                }
+                            });
+                        }
                         ui.separator();
                         item!("Fit to window\t0", self.set_mode(ZoomMode::Fit));
                         item!("Actual size\t1", self.set_mode(ZoomMode::Actual));
+                        let lock_label = if self.zoom.locked {
+                            "Unlock zoom\tL"
+                        } else {
+                            "Lock zoom\tL"
+                        };
+                        item!(lock_label, self.zoom.locked = !self.zoom.locked);
                         ui.separator();
                         item!("Rotate right\tR", {
                             self.rot = (self.rot + 1) % 4;
@@ -1947,21 +2663,10 @@ impl eframe::App for App {
                             self.rot = (self.rot + 3) % 4;
                             self.retexture();
                         });
-                        ui.separator();
-                        let strip_label = if self.strip_on {
-                            "Hide filmstrip\tCtrl+T"
-                        } else {
-                            "Show filmstrip\tCtrl+T"
-                        };
-                        item!(strip_label, self.strip_on = !self.strip_on);
-                        let lock_label = if self.zoom.locked {
-                            "Unlock zoom\tL"
-                        } else {
-                            "Lock zoom\tL"
-                        };
-                        item!(lock_label, self.zoom.locked = !self.zoom.locked);
-                        ui.separator();
-                        item!("Color picker\tK", self.pick_mode = !self.pick_mode);
+                        item!("Flip horizontal\tCtrl+H", {
+                            self.flipped = !self.flipped;
+                            self.retexture();
+                        });
                         let enh_label = if self.enh {
                             "Auto-enhance: on\tE"
                         } else {
@@ -1971,8 +2676,35 @@ impl eframe::App for App {
                             self.enh = !self.enh;
                             self.retexture();
                         });
-                        item!("Save\tCtrl+S", self.save_current());
+                        item!("Color picker\tK", self.pick_mode = !self.pick_mode);
                         ui.separator();
+                        item!("Copy image\tCtrl+C", self.copy_image_to_clipboard());
+                        if self.current().is_some() {
+                            item!("Copy file path\tCtrl+Shift+C", self.copy_path_to_clipboard());
+                        }
+                        item!("Paste\tCtrl+V", self.paste_from_clipboard());
+                        ui.separator();
+                        item!("Save\tCtrl+S", self.save_current());
+                        item!("Save as...\tCtrl+Shift+S", self.save_as_dialog_async());
+                        if let Some(p) = self.current().map(|q| q.to_path_buf()) {
+                            item!("Move to Recycle Bin\tDel", {
+                                self.slideshow = None;
+                                self.confirm_delete = Some(p);
+                            });
+                        }
+                        ui.separator();
+                        let strip_label = if self.strip_on {
+                            "Hide filmstrip\tCtrl+T"
+                        } else {
+                            "Show filmstrip\tCtrl+T"
+                        };
+                        item!(strip_label, self.strip_on = !self.strip_on);
+                        let info_label = if self.show_info {
+                            "Hide photo info\tI"
+                        } else {
+                            "Show photo info\tI"
+                        };
+                        item!(info_label, self.show_info = !self.show_info);
                         let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                         let fs_label = if fs { "Leave fullscreen\tF" } else { "Enter fullscreen\tF" };
                         item!(fs_label, ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs)));
@@ -1980,32 +2712,125 @@ impl eframe::App for App {
                 })
                 .response
                 .rect;
-            if close {
-                self.menu_at = None;
-            } else if ctx.input(|i| i.pointer.primary_clicked())
-                && ctx
-                    .input(|i| i.pointer.hover_pos())
-                    .is_some_and(|p| !rect.contains(p))
+            if close
+                || (ctx.input(|i| i.pointer.primary_clicked())
+                    && ctx
+                        .input(|i| i.pointer.hover_pos())
+                        .is_some_and(|p| !rect.contains(p)))
             {
-                self.menu_at = None; // click outside closes
+                self.menu_at = None;
             }
         }
 
-        // fade animating → keep painting
         if self.fade.is_some() {
             ctx.request_repaint();
         }
-
-        // egui stops repainting when input stops, but the wheel settle and the
-        // worker-channel results need FUTURE frames — otherwise the master
-        // decode after a page never lands (tex stayed the 147px tile forever)
+        if self.toast.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
         if self.banked != 0 {
             ctx.request_repaint_after(SETTLE + Duration::from_millis(32));
         }
-        if self.decoding.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        if self.decoding.is_some() || !self.inflight_tiles.is_empty() || self.dialog_open {
+            ctx.request_repaint_after(Duration::from_millis(24));
         }
     }
+}
+
+fn edge_nav_rects(parea: egui::Rect) -> (egui::Rect, egui::Rect) {
+    let y = parea.center().y;
+    let l = egui::Rect::from_center_size(egui::pos2(parea.left() + 26.0, y), egui::vec2(38.0, 56.0));
+    let r = egui::Rect::from_center_size(egui::pos2(parea.right() - 26.0, y), egui::vec2(38.0, 56.0));
+    (l, r)
+}
+
+fn display_zoom_pct(area: egui::Rect, size: egui::Vec2, z: &Zoom) -> u32 {
+    (k_of(z, area, size) * 100.0).round().max(1.0) as u32
+}
+
+/// O(visible) filmstrip windowing: returns `(start_index, x0_of_start)`.
+/// Keeps `0..=index` left-aligned near the start, centers `index` mid-folder,
+/// and clamps cleanly to the right edge at the end of a folder.
+#[cfg(test)]
+fn strip_window(widths: &[f32], index: usize, left: f32, right: f32) -> (usize, f32) {
+    strip_window_by(widths.len(), index, left, right, |i| widths[i])
+}
+
+fn strip_window_by(
+    count: usize,
+    index: usize,
+    left: f32,
+    right: f32,
+    width_of: impl Fn(usize) -> f32,
+) -> (usize, f32) {
+    if count == 0 || index >= count {
+        return (0, left + 8.0);
+    }
+    let l_pad = left + 8.0;
+    let r_pad = right - 8.0;
+    let avail = (r_pad - l_pad).max(60.0);
+    let cur = width_of(index);
+
+    // Check forward distance from `index` to folder end (bounded by avail).
+    let mut after_w = 0.0f32;
+    let mut j = index + 1;
+    while j < count && after_w <= avail {
+        after_w += 2.0 + width_of(j);
+        j += 1;
+    }
+    let hit_end = j == count;
+
+    // Walk backward from `index` up to avail.
+    let mut total_back = 0.0f32;
+    let mut b = index;
+    while b > 0 && total_back + cur <= avail {
+        total_back += width_of(b - 1) + 2.0;
+        b -= 1;
+    }
+    let hit_start = b == 0;
+
+    // Case 1: whole folder fits on screen -> always flush left.
+    if hit_start && hit_end && total_back + cur + after_w <= avail {
+        return (0, l_pad);
+    }
+
+    // Case 2: near the start -> stay flush left until active tile passes center.
+    let target_x = l_pad + (avail - cur) * 0.5;
+    if hit_start && l_pad + total_back <= target_x {
+        return (0, l_pad);
+    }
+
+    // Case 3: near the end -> pin last tile flush with r_pad.
+    if hit_end && cur + after_w <= avail * 0.5 + cur * 0.5 {
+        let mut tail_acc = 0.0f32;
+        let mut k = count - 1;
+        let last_w = width_of(k);
+        while k > 0 {
+            let step = width_of(k - 1) + 2.0;
+            if tail_acc + step + last_w > avail {
+                break;
+            }
+            tail_acc += step;
+            k -= 1;
+        }
+        let x0 = (r_pad - last_w) - tail_acc;
+        return (k, x0);
+    }
+
+    // Case 4: centered mid-folder.
+    let mut acc = 0.0f32;
+    let mut start = index;
+    let max_left = (target_x - l_pad).max(0.0);
+    while start > 0 {
+        let step = width_of(start - 1) + 2.0;
+        if acc + step > max_left {
+            break;
+        }
+        acc += step;
+        start -= 1;
+    }
+    let x0 = target_x - acc;
+    (start, x0)
 }
 
 /// The central panel rect without building a Ui (for input math).
@@ -2090,37 +2915,105 @@ impl App {
         }
     }
 
+    fn peek_pixel_cached(&self, u: f32, v: f32) -> Option<[u8; 3]> {
+        let img: Arc<DynamicImage> = if let Some(c) = &self.clipboard_img {
+            Arc::clone(c)
+        } else {
+            let path = self.current()?;
+            pixel_cache().lock().ok()?.get(path).cloned()?
+        };
+        let (w, h) = (img.width(), img.height());
+        let (x, y) = display_to_src(u, v, self.rot, self.flipped, w, h);
+        let p = match img.as_ref() {
+            DynamicImage::ImageRgb8(rgb) => rgb.get_pixel(x, y).0,
+            DynamicImage::ImageRgba8(rgba) => {
+                let p = rgba.get_pixel(x, y).0;
+                [p[0], p[1], p[2]]
+            }
+            other => {
+                let p = other.to_rgba8().get_pixel(x, y).0;
+                [p[0], p[1], p[2]]
+            }
+        };
+        Some(p)
+    }
+
     /// One layer: photo floats over nothing; bars draw on top.
     fn paint(&mut self, ui: &mut egui::Ui) {
         let area = ui.max_rect();
-        // The window owns the mouse everywhere: one fill of alpha 1/255 —
-        // invisible over any wallpaper, but hit-tests to us (the old viewer
-        // measured 64% of its own window belonging to the browser behind).
         let painter = ui.painter().clone();
         let fs = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
         self.paint_backdrop(&painter, area, fs);
 
-        // photo + crossfade (old fades OUT on top — session rule)
         let parea = self.photo_area(area);
-        if let Some(tex) = self.tex.clone() {
+        let comparing = self.edits()
+            && self.confirm_delete.is_none()
+            && ui.ctx().input(|i| i.key_down(egui::Key::Backslash));
+        let active_tex = if comparing {
+            self.current()
+                .and_then(|p| self.cached_master(p))
+                .or_else(|| self.tex.clone())
+        } else {
+            self.tex.clone()
+        };
+
+        // photo + crossfade (new beneath, old fades OUT smoothly on top)
+        if let Some(tex) = active_tex.clone() {
             let size = tex.size_vec2();
             let rect = fit_rect(parea, size, &self.zoom);
-            // soft drop shadow: the photo floats on the letterbox
             for (pad, a) in [(6.0, 60u8), (14.0, 34), (26.0, 16)] {
                 painter.rect_filled(rect.expand(pad), 4.0, egui::Color32::from_black_alpha(a));
             }
-            let mut tint = egui::Color32::WHITE;
-            if let Some(t) = self.fade {
-                let a = ((t.elapsed().as_secs_f32() / FADE).min(1.0) * 255.0) as u8;
-                tint = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 255 - a);
-            }
-            if let Some(prev) = self.prev_tex.clone() {
-                if tint.a() > 0 {
-                    let ps = prev.size_vec2();
-                    painter.image(prev.id(), fit_rect(parea, ps, &self.zoom), uv(), tint);
+            painter.image(tex.id(), rect, uv(), egui::Color32::WHITE);
+            if !comparing {
+                if let (Some(t), Some(prev)) = (self.fade, self.prev_tex.clone()) {
+                    let a = ((t.elapsed().as_secs_f32() / FADE).min(1.0) * 255.0) as u8;
+                    let alpha = 255u8.saturating_sub(a);
+                    if alpha > 0 {
+                        let ps = prev.size_vec2();
+                        let tint = egui::Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+                        painter.image(prev.id(), fit_rect(parea, ps, &self.zoom), uv(), tint);
+                    }
                 }
             }
-            painter.image(tex.id(), rect, uv(), egui::Color32::WHITE);
+        }
+
+        // Edge navigation pills (< / >) on hover near left/right edge
+        let ptr_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+        if self.folder.len() > 1
+            && parea.width() > 240.0
+            && parea.height() > 120.0
+            && self.confirm_delete.is_none()
+            && self.menu_at.is_none()
+        {
+            let (left_nav, right_nav) = edge_nav_rects(parea);
+            let show_left = self.index > 0
+                && ptr_pos.is_some_and(|p| parea.contains(p) && p.x <= parea.left() + 92.0);
+            let show_right = self.index + 1 < self.folder.len()
+                && ptr_pos.is_some_and(|p| parea.contains(p) && p.x >= parea.right() - 92.0);
+            for (show, rect, is_left, delta) in [
+                (show_left, left_nav, true, -1i32),
+                (show_right, right_nav, false, 1i32),
+            ] {
+                if show {
+                    let resp = ui.allocate_rect(rect, egui::Sense::click());
+                    let bg = if resp.hovered() {
+                        egui::Color32::from_rgba_premultiplied(36, 42, 54, 210)
+                    } else {
+                        egui::Color32::from_rgba_premultiplied(16, 20, 28, 145)
+                    };
+                    painter.rect_filled(rect, 9.0, bg);
+                    let c = rect.center();
+                    let dx = if is_left { -4.5f32 } else { 4.5 };
+                    let s = egui::Stroke::new(2.0_f32, egui::Color32::WHITE);
+                    painter.line_segment([egui::pos2(c.x - dx, c.y - 8.0), egui::pos2(c.x + dx, c.y)], s);
+                    painter.line_segment([egui::pos2(c.x + dx, c.y), egui::pos2(c.x - dx, c.y + 8.0)], s);
+                    if resp.clicked() {
+                        self.slideshow = None;
+                        self.step(delta);
+                    }
+                }
+            }
         }
 
         // Picasa strip: navy band at the bottom (Ctrl+T hides the whole row)
@@ -2133,35 +3026,38 @@ impl App {
             painter.rect_filled(strip_rect, 0.0, egui::Color32::from_rgb(8, 9, 12));
         }
 
-        // floating chips, top-right. Row 1: leave fullscreen then close (red
-        // on hover). Row 2: rotate clockwise / counter-clockwise, same chip.
-        // `chips_rect` in `update()` keeps these off the photo.
-        //
-        // The icons are drawn, never typed: the default font has no glyph for
-        // the symbols this started with (`⤢`, and `✕` fell back to a box), and
-        // a missing glyph renders as an empty square.
-        let fs = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
+        // floating chips, top-right
         let icon = |p: &egui::Painter, r: egui::Rect, kind: u8| {
             let c = r.center();
             let s = egui::Stroke::new(1.8_f32, egui::Color32::WHITE);
             match kind {
-                // an X: two crossing strokes
+                // X: close
                 0 => {
                     let d = egui::vec2(6.0, 6.0);
                     p.line_segment([c - d, c + d], s);
                     p.line_segment([c + egui::vec2(-d.x, d.y), c + egui::vec2(d.x, -d.y)], s);
                 }
-                // an arrow to each corner: leave fullscreen
+                // Enter fullscreen: outward corner arrows
                 1 => {
                     for (dx, dy) in [(1.0f32, -1.0f32), (-1.0, 1.0)] {
-                        let tail = c + egui::vec2(-dx * 3.0, -dy * 3.0);
+                        let tail = c + egui::vec2(-dx * 2.5, -dy * 2.5);
                         let tip = c + egui::vec2(dx * 6.5, dy * 6.5);
                         p.line_segment([tail, tip], s);
                         p.line_segment([tip, tip + egui::vec2(-dx * 4.0, 0.0)], s);
                         p.line_segment([tip, tip + egui::vec2(0.0, -dy * 4.0)], s);
                     }
                 }
-                // a circular arrow: ccw for 2, cw for 3
+                // Leave fullscreen: inward arrows
+                5 => {
+                    for (dx, dy) in [(1.0f32, -1.0f32), (-1.0, 1.0)] {
+                        let tip = c + egui::vec2(dx * 2.0, dy * 2.0);
+                        let tail = c + egui::vec2(dx * 6.8, dy * 6.8);
+                        p.line_segment([tail, tip], s);
+                        p.line_segment([tip, tip + egui::vec2(dx * 4.0, 0.0)], s);
+                        p.line_segment([tip, tip + egui::vec2(0.0, dy * 4.0)], s);
+                    }
+                }
+                // circular arrow: ccw for 2, cw for 3
                 2 | 3 => {
                     let dir = if kind == 3 { 1.0f32 } else { -1.0 };
                     let rad = 6.0;
@@ -2185,7 +3081,7 @@ impl App {
                         egui::Stroke::NONE,
                     ));
                 }
-                // a sun: the auto-enhance toggle
+                // sun: auto-enhance toggle
                 _ => {
                     p.circle_stroke(c, 3.1, s);
                     for i in 0..8 {
@@ -2209,7 +3105,7 @@ impl App {
             } else if resp.hovered() {
                 egui::Color32::from_rgb(48, 55, 70)
             } else if on {
-                egui::Color32::from_rgb(30, 74, 122) // active toggle
+                egui::Color32::from_rgb(30, 74, 122)
             } else {
                 egui::Color32::from_rgba_premultiplied(16, 20, 30, 120)
             };
@@ -2218,19 +3114,20 @@ impl App {
             resp
         };
         let cr = chip_rects(area);
-        if fs
-            && chip(ui, 1, cr[0], false, false)
-                .on_hover_text("Leave fullscreen")
-                .clicked()
+        let fs_kind = if fs { 5 } else { 1 };
+        let fs_tip = if fs { "Leave fullscreen (F)" } else { "Fullscreen (F)" };
+        if chip(ui, fs_kind, cr[0], false, false)
+            .on_hover_text(fs_tip)
+            .clicked()
         {
             ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
         }
         if chip(ui, 0, cr[1], true, false).on_hover_text("Close").clicked() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if chip(ui, 2, cr[2], false, false)
-            .on_hover_text("Rotate left")
+            .on_hover_text("Rotate left (Shift+R)")
             .clicked()
         {
             self.rot = (self.rot + 3) % 4;
@@ -2238,7 +3135,7 @@ impl App {
             self.retexture();
         }
         if chip(ui, 3, cr[3], false, false)
-            .on_hover_text("Rotate right")
+            .on_hover_text("Rotate right (R)")
             .clicked()
         {
             self.rot = (self.rot + 1) % 4;
@@ -2254,13 +3151,12 @@ impl App {
             self.retexture();
         }
 
-        // info bar above (name + counter), thin grey
+        // info bar above the strip
         let bar_rect = egui::Rect::from_min_size(
             egui::pos2(area.left(), strip_rect.top() - BAR),
             egui::vec2(area.width(), BAR),
         );
         painter.rect_filled(bar_rect, 0.0, egui::Color32::from_rgb(20, 21, 24));
-        // hairline separating the bar from the photo above it
         painter.rect_stroke(
             egui::Rect::from_min_size(
                 bar_rect.left_top(),
@@ -2270,37 +3166,105 @@ impl App {
             egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 46, 52)),
             egui::StrokeKind::Inside,
         );
-        if let Some(p) = self.current() {
-            let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-            // info: counter (left) · dims + size (center) · name (right)
-            let dims = self.tex.as_ref().map(|t| {
-                let s = t.size_vec2();
-                format!("{}×{}", s.x as u32, s.y as u32)
-            }).unwrap_or_default();
-            let size = self.info_size; // stat once per photo, not per frame
-            let kb = if size > 1_048_576 {
-                format!("{:.1} MB", size as f64 / 1_048_576.0)
-            } else {
-                format!("{} KB", size / 1024)
-            };
-            // 12.5px: 11px was unreadable on a 1080p fullscreen window
-            let f = egui::FontId::proportional(12.5);
+        let f = egui::FontId::proportional(12.5);
+        if self.clipboard_img.is_some() {
+            let dims = self
+                .tex
+                .as_ref()
+                .map(|t| {
+                    let s = t.size_vec2();
+                    format!("{}×{}", s.x as u32, s.y as u32)
+                })
+                .unwrap_or_default();
+            let pct = self
+                .tex
+                .as_ref()
+                .map(|t| format!("  ·  {}%", display_zoom_pct(parea, t.size_vec2(), &self.zoom)))
+                .unwrap_or_default();
             painter.text(
                 bar_rect.left_top() + egui::vec2(12.0, BAR / 2.0),
                 egui::Align2::LEFT_CENTER,
-                format!("{} / {}", self.index + 1, self.folder.len()),
+                format!("Clipboard{pct}"),
                 f.clone(),
                 egui::Color32::from_rgb(214, 216, 222),
             );
             painter.text(
                 bar_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                format!(
-                    "{}  ·  {}{}",
-                    dims,
-                    kb,
-                    if self.enh { "  ·  enhanced" } else { "" }
-                ),
+                dims,
+                f.clone(),
+                egui::Color32::from_rgb(138, 141, 149),
+            );
+            painter.text(
+                bar_rect.right_center() - egui::vec2(12.0, 0.0),
+                egui::Align2::RIGHT_CENTER,
+                "Ctrl+Shift+S to save",
+                f.clone(),
+                egui::Color32::from_rgb(198, 200, 206),
+            );
+        } else if let Some(p) = self.current() {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let dims = self
+                .tex
+                .as_ref()
+                .map(|t| {
+                    let s = t.size_vec2();
+                    format!("{}×{}", s.x as u32, s.y as u32)
+                })
+                .unwrap_or_default();
+            let kb = format_bytes(self.info_size);
+            let pct = self
+                .tex
+                .as_ref()
+                .map(|t| format!("  ·  {}%", display_zoom_pct(parea, t.size_vec2(), &self.zoom)))
+                .unwrap_or_default();
+            let mut left_txt = format!("{} / {}{}", self.index + 1, self.folder.len(), pct);
+            if self.zoom.locked {
+                left_txt.push_str("  ·  LOCK");
+            }
+            if self.slideshow.is_some() {
+                left_txt.push_str("  ·  PLAY");
+            }
+            painter.text(
+                bar_rect.left_top() + egui::vec2(12.0, BAR / 2.0),
+                egui::Align2::LEFT_CENTER,
+                left_txt,
+                f.clone(),
+                egui::Color32::from_rgb(214, 216, 222),
+            );
+
+            let mut center_parts = Vec::new();
+            if !dims.is_empty() {
+                center_parts.push(dims);
+            }
+            center_parts.push(kb);
+            if area.width() >= 920.0 {
+                if let Some((_, ex)) = &self.exif {
+                    if let Some(sum) = ex.inline_summary() {
+                        center_parts.push(sum);
+                    }
+                }
+            }
+            if let Some(anim) = &self.anim {
+                if anim.frames.len() >= 2 {
+                    center_parts.push(format!(
+                        "{} {}/{}",
+                        if anim.playing { "▶" } else { "❚❚" },
+                        anim.current + 1,
+                        anim.frames.len()
+                    ));
+                }
+            }
+            if self.enh {
+                center_parts.push("enhanced".into());
+            }
+            if self.rot != 0 || self.flipped {
+                center_parts.push("edited".into());
+            }
+            painter.text(
+                bar_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                center_parts.join("  ·  "),
                 f.clone(),
                 egui::Color32::from_rgb(138, 141, 149),
             );
@@ -2308,80 +3272,42 @@ impl App {
                 bar_rect.right_center() - egui::vec2(12.0, 0.0),
                 egui::Align2::RIGHT_CENTER,
                 &name,
-                f,
+                f.clone(),
                 egui::Color32::from_rgb(198, 200, 206),
             );
         }
 
-        // tiles — collect hover/clicks, then act (borrow-checker friendly)
+        // O(visible) filmstrip tiles
         let mut hot = false;
         let mut clicked: Option<usize> = None;
         let count = if self.strip_on { self.folder.len() } else { 0 };
-        // tiles advance by their true width (aspect-preserved), like Picasa
-        let mut x = area.left() + 8.0;
         let mut start = 0usize;
-        // keep the current tile in view: shift the row when it lands off-screen
+        let mut x = area.left() + 8.0;
+        let wid = |t: &egui::TextureHandle| {
+            let s = t.size_vec2();
+            (s.x * (TILE / s.y)).clamp(20.0, TILE * 2.0)
+        };
         if count > 0 {
-            let wid = |t: &egui::TextureHandle| {
-                let s = t.size_vec2();
-                (s.x * (TILE / s.y)).clamp(20.0, TILE * 2.0)
-            };
-            let mut pos = x;
-            for i in 0..self.index {
-                // ponytail: an undecoded tile still occupies its fallback
-                // width — counting it as zero pinned `start` at 0 while
-                // scrolling mid-folder and pushed the current photo off-screen.
-                pos += self
-                    .thumbs
-                    .get(&self.folder[i])
-                    .map(wid)
-                    .unwrap_or(60.0) + 2.0;
-            }
-            let cur = self.thumbs.get(&self.folder[self.index]).map(wid).unwrap_or(60.0);
-            if pos + cur > area.right() - 8.0 {
-                let over = pos + cur - (area.right() - 8.0);
-                x -= over;
-                // ponytail: pos is estimated with fallback widths; if every tile
-                // before the current one is undecoded, over can exceed the whole
-                // strip width and x goes negative — tiles then draw off-screen
-                // and the strip reads black. Floor x at the left edge; the
-                // walk-back below still skips fully off-screen tiles.
-                if x < area.left() + 8.0 {
-                    x = area.left() + 8.0;
-                }
-                // draw only tiles that stay on screen after the shift:
-                // walk back until the previous tile is fully left of the view
-                let limit = area.right() - 8.0 - cur; // == pos - over
-                let mut i = self.index;
-                let mut acc = 0.0;
-                while i > 0 && acc < limit {
-                    acc += self.folder.get(i - 1)
-                        .map(|n| self.thumbs.get(n).map(wid).unwrap_or(60.0) + 2.0)
-                        .unwrap_or(0.0);
-                    i -= 1;
-                }
-                start = i;
-            }
+            let (s_idx, x0) = strip_window_by(count, self.index, area.left(), area.right(), |i| {
+                self.thumbs.get(&self.folder[i]).map(wid).unwrap_or(60.0)
+            });
+            start = s_idx;
+            x = x0;
         }
+        let strip_painter = painter.with_clip_rect(strip_rect);
+        let mut vis_end = start;
         for i in start..count {
-            // ponytail: an undecoded tile still gets a slot + an interactive
-            // rect (grey placeholder). Skipping it left a hole with no Sense,
-            // so a wheel over the black stretch fell through to the photo path
-            // — scrolling went backwards and zoomed instead of paging.
             let (w, r) = match self.thumbs.get(&self.folder[i]) {
                 Some(tex) => {
-                    let sz = tex.size_vec2();
-                    let w = (sz.x * (TILE / sz.y)).clamp(20.0, TILE * 2.0);
+                    let w = wid(tex);
                     let r = egui::Rect::from_min_size(egui::pos2(x, strip_rect.top()), egui::vec2(w, TILE));
-                    painter.image(tex.id(), r, uv(), egui::Color32::WHITE);
+                    strip_painter.image(tex.id(), r, uv(), egui::Color32::WHITE);
                     (w, r)
                 }
                 None => {
-                    // pending tile: a soft slot, not a flat black hole —
-                    // the old flat fill read as a broken strip
                     let r = egui::Rect::from_min_size(egui::pos2(x, strip_rect.top()), egui::vec2(60.0, TILE));
-                    painter.rect_filled(r, 0.0, egui::Color32::from_rgb(30, 31, 35));
-                    painter.rect_filled(
+                    strip_painter.rect_filled(r, 0.0, egui::Color32::from_rgb(30, 31, 35));
+                    strip_painter.rect_filled(
                         egui::Rect::from_min_size(r.min, egui::vec2(r.width(), 1.0)),
                         0.0,
                         egui::Color32::from_rgb(40, 42, 47),
@@ -2390,15 +3316,13 @@ impl App {
                 }
             };
             if i == self.index {
-                // current tile: a 2px accent bar under it, not a thin ring
-                // that got lost against the photo
-                painter.rect_stroke(
+                strip_painter.rect_stroke(
                     r,
                     0.0,
                     egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(56, 145, 224)),
                     egui::StrokeKind::Inside,
                 );
-                painter.rect_filled(
+                strip_painter.rect_filled(
                     egui::Rect::from_min_max(
                         egui::pos2(r.left(), r.bottom() - 3.0),
                         egui::pos2(r.right(), r.bottom()),
@@ -2407,50 +3331,40 @@ impl App {
                     egui::Color32::from_rgb(56, 145, 224),
                 );
             }
-            let resp = ui.allocate_rect(r, egui::Sense::click());
-            if resp.hovered() {
-                hot = true;
-            }
-            if resp.clicked() {
-                clicked = Some(i);
+            let hit_r = r.intersect(strip_rect);
+            if hit_r.width() > 1.0 {
+                let resp = ui.allocate_rect(hit_r, egui::Sense::click());
+                if resp.hovered() {
+                    hot = true;
+                }
+                if resp.clicked() {
+                    clicked = Some(i);
+                }
             }
             x += w + 2.0;
+            vis_end = i + 1;
             if x > area.right() {
-                break; // beyond the screen: skip the rest (they're off-view)
+                break;
             }
         }
         self.strip_hover = hot;
         if let Some(i) = clicked {
+            self.slideshow = None;
             self.index = i;
             self.show_current();
         }
 
-        // preload: decode every tile the strip can actually show right now,
-        // not just the immediate neighbours — at the end of a long folder the
-        // visible window (30 tiles) would otherwise stay blank because only
-        // ±1 around the current index was ever queued. Tiles now run on their
-        // own 2-thread pool (see queue_thumb), so the master is unaffected.
         if self.strip_on {
-            let vis_start = start.min(count);
-            let mut vis_end = (vis_start + 1).min(count);
-            let mut xw = area.left() + 8.0;
-            // ponytail: assume average tile width; walk until off-screen right.
-            // Over-queues a couple of tiles — decode is cached, never wasted.
-            const AVG_TILE: f32 = TILE * 0.7;
-            while xw < area.right() && vis_end < count {
-                xw += AVG_TILE + 2.0;
-                vis_end += 1;
-            }
-            // ponytail: over-queue by 10 — decode is deduped and cached.
-            vis_end = (vis_end + 10).min(count);
-            for i in vis_start..vis_end {
+            let q_start = start.saturating_sub(4);
+            let q_end = (vis_end + 10).min(count);
+            for i in q_start..q_end {
                 if let Some(n) = self.folder.get(i) {
                     if !self.thumbs.contains_key(n) {
                         self.queue_thumb(n.clone());
                     }
                 }
             }
-        } else if let Some(p) = self.current().map(|p| p.to_path_buf()) {
+        } else if self.current().is_some() {
             for d in [-1i64, 1] {
                 if let Some(n) = self.folder.get((self.index as i64 + d) as usize) {
                     if !self.thumbs.contains_key(n) {
@@ -2458,22 +3372,246 @@ impl App {
                     }
                 }
             }
-            let _ = p;
+        }
+
+        // EXIF Metadata HUD (I key)
+        if self.show_info {
+            let mut rows: Vec<(String, String)> = Vec::new();
+            if let Some(p) = self.current() {
+                rows.push((
+                    "File".into(),
+                    p.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                ));
+            } else if self.clipboard_img.is_some() {
+                rows.push(("Source".into(), "Clipboard".into()));
+            }
+            if let Some(t) = &self.tex {
+                let s = t.size_vec2();
+                rows.push(("Size".into(), format!("{} × {} px", s.x as u32, s.y as u32)));
+            }
+            if self.info_size > 0 {
+                rows.push(("Disk".into(), format_bytes(self.info_size)));
+            }
+            if let Some((_, ex)) = &self.exif {
+                for (k, v) in ex.hud_rows() {
+                    rows.push((k.to_string(), v));
+                }
+            }
+            if let Some(anim) = &self.anim {
+                rows.push(("Frames".into(), format!("{} ({})", anim.frames.len(), if anim.playing { "playing" } else { "paused" })));
+            }
+            if !rows.is_empty() {
+                let row_h = 20.0f32;
+                let hud_w = 310.0f32.min((parea.width() - 28.0).max(200.0));
+                let hud_h = 20.0 + rows.len() as f32 * row_h;
+                let hud_rect = egui::Rect::from_min_size(
+                    egui::pos2(parea.left() + 14.0, parea.top() + 14.0),
+                    egui::vec2(hud_w, hud_h),
+                );
+                painter.rect_filled(
+                    hud_rect,
+                    8.0,
+                    egui::Color32::from_rgba_premultiplied(16, 18, 23, 224),
+                );
+                painter.rect_stroke(
+                    hud_rect,
+                    8.0,
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(52, 57, 68)),
+                    egui::StrokeKind::Inside,
+                );
+                let kf = egui::FontId::proportional(11.5);
+                let vf = egui::FontId::proportional(12.0);
+                for (idx, (k, v)) in rows.iter().enumerate() {
+                    let y = hud_rect.top() + 10.0 + idx as f32 * row_h + row_h * 0.5;
+                    painter.text(
+                        egui::pos2(hud_rect.left() + 12.0, y),
+                        egui::Align2::LEFT_CENTER,
+                        k,
+                        kf.clone(),
+                        egui::Color32::from_rgb(138, 144, 158),
+                    );
+                    painter.text(
+                        egui::pos2(hud_rect.left() + 82.0, y),
+                        egui::Align2::LEFT_CENTER,
+                        v,
+                        vf.clone(),
+                        egui::Color32::from_rgb(228, 232, 240),
+                    );
+                }
+            }
+        }
+
+        // Color picker live loupe near cursor
+        if self.pick_mode {
+            if let (Some(pos), Some(tex)) = (ptr_pos, &self.tex) {
+                let rect = fit_rect(parea, tex.size_vec2(), &self.zoom);
+                if rect.contains(pos) {
+                    let u = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    let v = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                    if let Some(px) = self.peek_pixel_cached(u, v) {
+                        let hex = format!("#{:02X}{:02X}{:02X}", px[0], px[1], px[2]);
+                        let lx = (pos.x + 16.0).min(parea.right() - 108.0).max(parea.left() + 6.0);
+                        let ly = (pos.y - 34.0).max(parea.top() + 6.0);
+                        let pill = egui::Rect::from_min_size(egui::pos2(lx, ly), egui::vec2(96.0, 26.0));
+                        painter.rect_filled(pill, 6.0, egui::Color32::from_rgba_premultiplied(18, 20, 25, 235));
+                        painter.rect_stroke(pill, 6.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(64, 70, 84)), egui::StrokeKind::Inside);
+                        let swatch = egui::Rect::from_min_size(egui::pos2(pill.left() + 6.0, pill.top() + 5.0), egui::vec2(16.0, 16.0));
+                        painter.rect_filled(swatch, 3.0, egui::Color32::from_rgb(px[0], px[1], px[2]));
+                        painter.rect_stroke(swatch, 3.0, egui::Stroke::new(1.0_f32, egui::Color32::WHITE), egui::StrokeKind::Inside);
+                        painter.text(
+                            egui::pos2(swatch.right() + 7.0, pill.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            hex,
+                            egui::FontId::monospace(11.5),
+                            egui::Color32::from_rgb(235, 238, 245),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Before/After badge OR Toast pill at top-center
+        let badge_msg: Option<(String, u8)> = if comparing {
+            Some(("ORIGINAL".to_string(), 235))
+        } else if let Some((msg, t)) = &self.toast {
+            let rem = TOAST_TTL.saturating_sub(t.elapsed()).as_secs_f32();
+            let alpha = ((rem / 0.30).clamp(0.0, 1.0) * 230.0) as u8;
+            Some((msg.clone(), alpha))
+        } else {
+            None
+        };
+        if let Some((msg, alpha)) = badge_msg {
+            if alpha > 0 {
+                let w = (msg.chars().count() as f32 * 7.2 + 28.0).clamp(90.0, 360.0);
+                let pill = egui::Rect::from_center_size(
+                    egui::pos2(parea.center().x, parea.top() + 24.0),
+                    egui::vec2(w, 28.0),
+                );
+                painter.rect_filled(
+                    pill,
+                    14.0,
+                    egui::Color32::from_rgba_premultiplied(20, 22, 28, alpha),
+                );
+                painter.rect_stroke(
+                    pill,
+                    14.0,
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_premultiplied(74, 82, 98, alpha)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    pill.center(),
+                    egui::Align2::CENTER_CENTER,
+                    msg,
+                    egui::FontId::proportional(12.5),
+                    egui::Color32::from_rgba_unmultiplied(238, 240, 246, alpha),
+                );
+            }
+        }
+
+        // Confirm Recycle Bin delete modal
+        if let Some(del_path) = self.confirm_delete.clone() {
+            painter.rect_filled(area, 0.0, egui::Color32::from_black_alpha(145));
+            let _ = ui.allocate_rect(area, egui::Sense::click());
+            let card = egui::Rect::from_center_size(area.center(), egui::vec2(360.0, 136.0));
+            painter.rect_filled(card, 10.0, egui::Color32::from_rgb(24, 26, 32));
+            painter.rect_stroke(
+                card,
+                10.0,
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(62, 68, 82)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                egui::pos2(card.left() + 20.0, card.top() + 26.0),
+                egui::Align2::LEFT_CENTER,
+                "Move to Recycle Bin?",
+                egui::FontId::proportional(15.5),
+                egui::Color32::from_rgb(240, 242, 248),
+            );
+            let fname = del_path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let short_name = if fname.chars().count() > 40 {
+                let tail: String = fname.chars().take(37).collect();
+                format!("{tail}…")
+            } else {
+                fname
+            };
+            painter.text(
+                egui::pos2(card.left() + 20.0, card.top() + 54.0),
+                egui::Align2::LEFT_CENTER,
+                short_name,
+                egui::FontId::proportional(12.5),
+                egui::Color32::from_rgb(156, 162, 176),
+            );
+            let cancel_r = egui::Rect::from_min_size(
+                egui::pos2(card.right() - 252.0, card.bottom() - 46.0),
+                egui::vec2(104.0, 30.0),
+            );
+            let del_r = egui::Rect::from_min_size(
+                egui::pos2(card.right() - 138.0, card.bottom() - 46.0),
+                egui::vec2(120.0, 30.0),
+            );
+            let c_resp = ui.allocate_rect(cancel_r, egui::Sense::click());
+            painter.rect_filled(
+                cancel_r,
+                6.0,
+                if c_resp.hovered() {
+                    egui::Color32::from_rgb(56, 62, 74)
+                } else {
+                    egui::Color32::from_rgb(40, 44, 54)
+                },
+            );
+            painter.text(
+                cancel_r.center(),
+                egui::Align2::CENTER_CENTER,
+                "Cancel (Esc)",
+                egui::FontId::proportional(12.5),
+                egui::Color32::WHITE,
+            );
+            let d_resp = ui.allocate_rect(del_r, egui::Sense::click());
+            painter.rect_filled(
+                del_r,
+                6.0,
+                if d_resp.hovered() {
+                    egui::Color32::from_rgb(214, 58, 48)
+                } else {
+                    egui::Color32::from_rgb(184, 44, 36)
+                },
+            );
+            painter.text(
+                del_r.center(),
+                egui::Align2::CENTER_CENTER,
+                "Delete (Enter)",
+                egui::FontId::proportional(12.5),
+                egui::Color32::WHITE,
+            );
+            if c_resp.clicked() {
+                self.confirm_delete = None;
+            } else if d_resp.clicked() {
+                self.confirm_and_delete_current();
+            }
         }
 
         if let Some(e) = &self.error.clone() {
-            painter.text(area.center(), egui::Align2::CENTER_CENTER, e,
-                egui::FontId::proportional(14.0), egui::Color32::from_rgb(230, 120, 120));
+            painter.text(
+                area.center(),
+                egui::Align2::CENTER_CENTER,
+                e,
+                egui::FontId::proportional(14.0),
+                egui::Color32::from_rgb(230, 120, 120),
+            );
         }
         if self.tex.is_none() && self.error.is_none() {
-            // RAW takes seconds — say so instead of looking hung
             let msg = match self.current() {
                 Some(p) if is_raw(p) => "Decoding RAW…",
                 Some(_) => "Loading…",
                 None => "No image — drop a photo here · Ctrl+O",
             };
-            painter.text(area.center(), egui::Align2::CENTER_CENTER, msg,
-                egui::FontId::proportional(14.0), egui::Color32::from_rgb(226, 229, 236));
+            painter.text(
+                area.center(),
+                egui::Align2::CENTER_CENTER,
+                msg,
+                egui::FontId::proportional(14.0),
+                egui::Color32::from_rgb(226, 229, 236),
+            );
         }
     }
 }
@@ -2538,7 +3676,7 @@ fn zoom_step(z: &mut Zoom, area: egui::Rect, size: egui::Vec2, f: f32, pt: egui:
         return;
     }
     z.mode = ZoomMode::Actual;
-    z.scale = (old.width() / size.x) * f;
+    z.scale = ((old.width() / size.x) * f).clamp(0.02, 64.0);
     let new = fit_rect(area, size, z);
     let rx = new.width() / old.width();
     let ry = new.height() / old.height();
@@ -2570,7 +3708,7 @@ mod decode_tests {
         }
         let mut sum = [0u64; 3];
         let mut n = 0u64;
-        for py in rgba.chunks_exact(4).step_by(137) {
+        for py in rgba.as_chunks::<4>().0.iter().step_by(137) {
             sum[0] += py[0] as u64;
             sum[1] += py[1] as u64;
             sum[2] += py[2] as u64;
@@ -2676,7 +3814,7 @@ mod decode_tests {
         // source touched later → the thumb is stale
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let mut f = std::fs::File::create(&src).unwrap();
-        f.write_all(&red.to_rgba8().as_raw()).unwrap();
+        f.write_all(red.to_rgba8().as_raw()).unwrap();
         drop(f);
         assert!(!thumb_is_fresh(&src), "a thumb older than its source is stale");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2816,7 +3954,7 @@ mod zoom_tests {
                     for dx in 0..dw {
                         let xf = if flipped { dw - 1 - dx } else { dx };
                         let want = match rot & 3 {
-                            1 => (dy as u32, sh - 1 - xf),
+                            1 => (dy, sh - 1 - xf),
                             2 => (sw - 1 - xf, sh - 1 - dy),
                             3 => (sw - 1 - dy, xf),
                             _ => (xf, dy),
@@ -2890,10 +4028,12 @@ mod zoom_tests {
     #[test]
     fn axes_clamp_independently() {
         // tiny: centred on both axes (nothing to pan to)
-        let mut z = Zoom::default();
-        z.mode = ZoomMode::Actual;
-        z.scale = 0.02;
-        z.offset = egui::vec2(500.0, -300.0);
+        let mut z = Zoom {
+            mode: ZoomMode::Actual,
+            scale: 0.02,
+            offset: egui::vec2(500.0, -300.0),
+            ..Default::default()
+        };
         clamp_view(&mut z, area(), img());
         let r = fit_rect(area(), img(), &z);
         assert!(
@@ -2917,10 +4057,12 @@ mod zoom_tests {
         // wider than the view but shorter: free horizontally, centred
         // vertically — the two axes decide alone
         let wide = egui::vec2(4000.0, 2000.0);
-        let mut z = Zoom::default();
-        z.mode = ZoomMode::Actual;
-        z.scale = 0.26; // → 1040×520 in 1000×700
-        z.offset = egui::vec2(777.0, -555.0);
+        let mut z = Zoom {
+            mode: ZoomMode::Actual,
+            scale: 0.26, // → 1040×520 in 1000×700
+            offset: egui::vec2(777.0, -555.0),
+            ..Default::default()
+        };
         clamp_view(&mut z, area(), wide);
         assert!(z.offset.x == 777.0, "wide axis stays free: {}", z.offset.x);
         assert!(z.offset.y == 0.0, "short axis centred: {}", z.offset.y);
@@ -2936,8 +4078,10 @@ mod zoom_tests {
     fn a_fitted_axis_cannot_be_panned() {
         // fit view: every axis fits → a drag is reset, the photo cannot be
         // lost in the letterbox (the dizzying drift the old notes warn about)
-        let mut z = Zoom::default(); // 933×700 fitted into 1000×700
-        z.offset = egui::vec2(40.0, -30.0);
+        let mut z = Zoom {
+            offset: egui::vec2(40.0, -30.0), // 933×700 fitted into 1000×700
+            ..Default::default()
+        };
         clamp_view(&mut z, area(), img());
         assert!(
             z.offset == egui::Vec2::ZERO,
@@ -3063,7 +4207,7 @@ mod raw_tests {
         let rgb = img.to_rgb8();
         let mut sums = [0f64; 3];
         let mut n = 0f64;
-        for px in rgb.chunks_exact(4001) {
+        for px in rgb.as_chunks::<4001>().0.iter() {
             // prime stride: samples every channel across the whole frame
             sums[0] += px[0] as f64;
             sums[1] += px[1] as f64;
@@ -3258,6 +4402,119 @@ mod raw_tests {
         egui::ColorImage {
             size: [dwi, dh as usize],
             pixels,
+        }
+    }
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn strip_window_keeps_active_tile_inside_bounds_everywhere() {
+        let widths = vec![60.0f32; 80];
+        let left = 0.0;
+        let right = 1000.0;
+        for idx in 0..widths.len() {
+            let (start, mut x) = strip_window(&widths, idx, left, right);
+            assert!(start <= idx, "start {start} > idx {idx}");
+            let mut active_rect = None;
+            for (i, &w) in widths.iter().enumerate().skip(start) {
+                if i == idx {
+                    active_rect = Some((x, x + w));
+                    break;
+                }
+                x += w + 2.0;
+            }
+            let (ax0, ax1) = active_rect.expect("active tile drawn");
+            assert!(
+                ax0 >= left + 7.5 && ax1 <= right - 7.5,
+                "idx {idx}: tile ({ax0}..{ax1}) clipped outside [{}, {}]",
+                left + 8.0,
+                right - 8.0
+            );
+        }
+        // Small folder (< viewport): always flush left from index 0
+        let small = vec![60.0f32; 4];
+        for idx in 0..4 {
+            assert_eq!(strip_window(&small, idx, 0.0, 1000.0), (0, 8.0));
+        }
+    }
+
+    #[test]
+    fn next_index_after_delete_clamps_gracefully() {
+        assert_eq!(next_index_after_delete(0, 0), 0);
+        assert_eq!(next_index_after_delete(0, 5), 0);
+        assert_eq!(next_index_after_delete(4, 4), 3);
+        assert_eq!(next_index_after_delete(2, 4), 2);
+    }
+
+    #[test]
+    fn heavy_cache_format_skips_fast_formats() {
+        assert!(is_heavy_cache_format(Path::new("a.arw")));
+        assert!(is_heavy_cache_format(Path::new("a.NEF")));
+        assert!(is_heavy_cache_format(Path::new("a.tiff")));
+        assert!(!is_heavy_cache_format(Path::new("a.jpg")));
+        assert!(!is_heavy_cache_format(Path::new("a.png")));
+        assert!(!is_heavy_cache_format(Path::new("a.webp")));
+    }
+
+    #[test]
+    fn anim_gif_roundtrip_decodes_all_frames() {
+        use image::{Delay, Frame, RgbaImage};
+        let dir = std::env::temp_dir().join("p2_anim_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("two_frames.gif");
+        let f1 = Frame::from_parts(
+            RgbaImage::from_pixel(12, 10, image::Rgba([255, 0, 0, 255])),
+            0,
+            0,
+            Delay::from_numer_denom_ms(80, 1),
+        );
+        let f2 = Frame::from_parts(
+            RgbaImage::from_pixel(12, 10, image::Rgba([0, 0, 255, 255])),
+            0,
+            0,
+            Delay::from_numer_denom_ms(120, 1),
+        );
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut enc = image::codecs::gif::GifEncoder::new(file);
+            enc.encode_frames([f1, f2]).unwrap();
+        }
+        let frames = decode_anim_frames(&path).expect("2 anim frames");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].0.size, [12, 10]);
+        assert!(frames[0].1.as_millis() >= 20);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rgba_bake_color_matches_reference() {
+        let img = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(7, 5, |x, y| {
+            image::Rgba([
+                (x * 31 + y * 9) as u8,
+                (x * 7 + y * 41) as u8,
+                (x * 13 + y * 17 + 40) as u8,
+                200,
+            ])
+        }));
+        for rot in 0..4u8 {
+            for flipped in [false, true] {
+                for enh in [false, true] {
+                    let want = {
+                        let d = apply_xform(&img, rot, flipped);
+                        let d = if enh { apply_lut_owned(d, &enhance_lut(&img)) } else { d };
+                        to_color_image(&d)
+                    };
+                    let got = bake_color(&img, rot, flipped, enh);
+                    assert_eq!(
+                        (got.size, &got.pixels),
+                        (want.size, &want.pixels),
+                        "rgba rot={rot} flip={flipped} enh={enh}"
+                    );
+                }
+            }
         }
     }
 }

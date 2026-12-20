@@ -4,7 +4,9 @@
 // GUI app: no console window flashing behind it when launched from Explorer
 #![windows_subsystem = "windows"]
 
+mod exif;
 mod viewer;
+mod win32;
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();

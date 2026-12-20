@@ -28,21 +28,32 @@ A fast, minimal photo viewer for Windows. Built with Rust and egui.
 - HDR: EXR, HDR, PFM, FITS
 - Animated: GIF, APNG, WebP
 
-**Navigation**
-- Arrow keys or wheel to page
-- Ctrl+wheel to zoom, drag to pan
-- R to rotate, Ctrl+H to flip
-- E toggles auto-enhance (auto levels + white balance)
-- Ctrl+T toggles the filmstrip
-- F for fullscreen
-- K arms the colour picker, Ctrl+S saves the current view — rotate, flip and
-  enhance are written into the file (a RAW, or a format this build cannot
-  re-encode, saves a rotated `<name>_edited.jpg` beside it)
-- Top-right chips do the same with the mouse: sun = auto-enhance, ↺/↻ = rotate
+**Navigation & Shortcuts**
+- Arrow keys or wheel to page, hover left/right edge for quick `‹`/`›` arrows
+- Ctrl+wheel or click-photo to zoom (`0` Fit, `1` 100%, `L` Lock zoom), drag to pan
+- `R` / `Shift+R` to rotate, `Ctrl+H` to flip horizontally
+- `E` toggles auto-enhance (auto levels + white balance), hold `\` for Before/After original comparison
+- `I` toggles the EXIF metadata HUD (camera, lens, focal length, aperture, shutter, ISO, date); compact summary also sits in the bottom info bar
+- `P` plays/pauses animated GIF/WebP/APNG; `,` / `.` steps frame-by-frame
+- `S` starts/stops slideshow auto-advance
+- `Ctrl+T` toggles the filmstrip, `F` / `F11` toggles fullscreen (or double-click / middle-click photo)
+- `K` arms the colour picker with live hex loupe; click copies `#RRGGBB`
+- `Ctrl+C` copies rendered image, `Ctrl+Shift+C` copies file path, `Ctrl+V` pastes image or path
+- `Ctrl+O` opens file dialog, `Ctrl+E` reveals in Explorer, `Del` moves to Recycle Bin (with confirmation)
+- `Ctrl+S` saves edits into the file, `Ctrl+Shift+S` opens Save As (a RAW, or a format this build cannot re-encode, saves `<name>_edited.jpg` beside it)
+- Top-right chips: fullscreen toggle, close, ↺/↻ rotate, sun auto-enhance
 
 **Open with**
 - Registered as OpenWith for all photo and RAW formats
 - Never hijacks your default apps
+
+## What's new in 2.4.0
+
+- **EXIF HUD & Info Bar:** Zero-crate JPEG/TIFF + header-only RAW EXIF reader (`I` overlay + inline info bar summary: focal length, aperture, shutter, ISO).
+- **Animated GIF / WebP / APNG playback:** Smooth frame-timed animation with `P` play/pause, `,`/`.` frame stepping, and non-destructive rotate/flip/enhance support.
+- **Native Windows integration:** `Ctrl+O` Open File, `Ctrl+Shift+S` Save As, `Ctrl+E` Reveal in Explorer, and safe `Del` to Recycle Bin — zero new crates.
+- **Clipboard & Productivity:** `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+V` (copy image/path, paste image or file path), `S` slideshow, `\` hold Before/After comparison, live `#RRGGBB` cursor loupe on `K`, hover edge arrows (`‹`/`›`), and toast feedback.
+- **Performance & Rendering:** Fast formats (JPEG/PNG/WebP) skip full-frame `.png` disk caching (while still caching 147px `.t.png` thumbnails in the background), worker-to-UI delivery no longer waits on disk cache serialization, RGBA8 single-pass LUT+transform baking added, O(visible) zero-allocation filmstrip windowing, and mipmapped linear texture filtering.
 
 ## Speed & fixes (2.3.3)
 
@@ -61,7 +72,7 @@ A fast, minimal photo viewer for Windows. Built with Rust and egui.
 
 ## Install
 
-Download `picoSun2-setup-2.3.3.exe` from the [latest release](https://github.com/Nim4a/picoSun2/releases/latest).
+Download `picoSun2-setup-2.4.0.exe` from the [latest release](https://github.com/Nim4a/picoSun2/releases/latest).
 
 Or grab the portable `picosun2.exe` directly.
 
@@ -122,22 +133,32 @@ MIT
 - HDR: EXR, HDR, PFM, FITS
 - انیمیشن: GIF, APNG, WebP
 
-**ناوبری**
-- کلید جهت‌دار یا موس برای جابجایی
-- Ctrl+موس برای زوم، درگ برای پن
-- R چرخش، Ctrl+H آینه افقی
-- E روشن/خاموش کردن بهبود خودکار (تراز خودکار + تعادل سفیدی)
-- Ctrl+T نمایش/مخفی کردن نوار پایین
-- F فول‌اسکرین
-- K انتخاب رنگ، Ctrl+S ذخیرهٔ نمای فعلی — چرخش، آینه و بهبود داخل خود
-  فایل نوشته میشود (برای RAW یا فرمتی که این ساخت نمیتواند بازنویسی
-  کند، یک فایل `_edited.jpg` چرخیده کنارش ذخیره میشود)
-- دکمههای گوشهٔ بالا-راست همان کار را با موس میکنند: خورشید = بهبود خودکار،
-  ↺/↻ = چرخش
+**ناوبری و میانبرها**
+- کلید جهت‌دار یا موس برای جابجایی، یا حرکت موس نزدیک لبهٔ چپ/راست برای دکمه‌های `‹`/`›`
+- Ctrl+موس یا کلیک روی عکس برای زوم (`0` فیت، `1` صددرصد، `L` قفل زوم)، درگ برای پن
+- `R` / `Shift+R` چرخش، `Ctrl+H` آینه افقی
+- `E` روشن/خاموش کردن بهبود خودکار، نگه‌داشتن `\` برای مقایسهٔ قبل/بعد (اصلی)
+- `I` نمایش/مخفی کردن کارت اطلاعات EXIF (دوربین، لنز، فاصله کانونی، دیافراگم، شاتر، ایزو، تاریخ) + خلاصه در نوار پایین
+- `P` پخش/توقف انیمیشن GIF/WebP/APNG؛ `,` / `.` رفتن فریم به فریم
+- `S` شروع/توقف اسلایدشو خودکار
+- `Ctrl+T` نمایش/مخفی کردن نوار پایین، `F` / `F11` فول‌اسکرین (یا دابل‌کلیک / میانی موس)
+- `K` انتخاب رنگ با لوپ زنده و کد هگز کنار کرسر؛ کلیک کد `#RRGGBB` را کپی می‌کند
+- `Ctrl+C` کپی عکس، `Ctrl+Shift+C` کپی مسیر فایل، `Ctrl+V` پیست عکس یا مسیر
+- `Ctrl+O` باز کردن فایل، `Ctrl+E` نمایش فایل در Explorer، `Del` انتقال ایمن به سطل زباله (با تأیید)
+- `Ctrl+S` ذخیره، `Ctrl+Shift+S` ذخیره با نام جدید (برای RAW فایل `_edited.jpg` کنارش ذخیره می‌شود)
+- دکمه‌های بالا-راست: تغییر وضعیت فول‌اسکرین، بستن، ↺/↻ چرخش، خورشید بهبود خودکار
 
 **Open with**
 - به‌عنوان OpenWith برای همهٔ فرمت‌های عکس و RAW ثبت می‌شود
 - هرگز برنامهٔ پیش‌فرض شما را عوض نمی‌کند
+
+## تغییرات نسخه ۲.۴.۰
+
+- **نمایش EXIF و خلاصهٔ نوار پایین:** پارسر سبک EXIF بدون crate اضافه برای JPEG/TIFF و خواندن هدر RAW بدون دیموزایک (`I` و نوار پایین).
+- **پخش کامل انیمیشن (GIF / WebP / APNG):** پخش خودکار با تایمینگ فریم، `P` توقف/پخش، `,`/`.` تک‌فریم و پشتیبانی از چرخش/آینه/بهبود روی انیمیشن.
+- **یکپارچه‌سازی بومی ویندوز:** دیالوگ‌های `Ctrl+O` و `Ctrl+Shift+S`، نمایش در اکسپلورر (`Ctrl+E`) و انتقال به Recycle Bin (`Del` با تأیید) بدون اضافه کردن crate.
+- **کلیپ‌بورد و ابزارهای حرفه‌ای:** کپی/پیست تصویر و مسیر (`Ctrl+C`/`Ctrl+Shift+C`/`Ctrl+V`)، اسلایدشو (`S`)، مقایسهٔ قبل/بعد (`\`)، لوپ رنگ زنده (`K`)، فلش‌های کناری (`‹`/`›`) و پیام‌های Toast.
+- **سرعت و کیفیت رندر:** حذف کش سنگین PNG برای فرمت‌های سریع مثل JPEG (با حفظ تامبنیل سریع `.t.png` در پس‌زمینه)، ارسال فوری تصویر به UI پیش از ذخیره کش، مسیر یک‌پاس سریع برای RGBA8، فیلماستریپ O(visible) بدون تخصیص حافظه و فیلتر mipmap خطی روی تکسچر اصلی.
 
 ## سرعت و رفع اشکال (۲.۳.۳)
 
@@ -156,7 +177,7 @@ MIT
 
 ### نصب
 
-`picoSun2-setup-2.3.3.exe` را از [آخرین ریلیز](https://github.com/Nim4a/picoSun2/releases/latest) دانلود کنید.
+`picoSun2-setup-2.4.0.exe` را از [آخرین ریلیز](https://github.com/Nim4a/picoSun2/releases/latest) دانلود کنید.
 
 یا مستقیماً `picosun2.exe` قابل‌حمل را بردارید.
 
