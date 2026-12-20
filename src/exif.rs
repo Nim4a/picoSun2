@@ -32,37 +32,7 @@ impl Default for ExifInfo {
 }
 
 impl ExifInfo {
-    pub fn hud_rows(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        if let Some(c) = &self.camera {
-            rows.push(("Camera", c.clone()));
-        }
-        if let Some(l) = &self.lens {
-            rows.push(("Lens", l.clone()));
-        }
-        let mut shot = Vec::new();
-        if let Some(f) = &self.focal_length {
-            shot.push(f.clone());
-        }
-        if let Some(a) = &self.aperture {
-            shot.push(a.clone());
-        }
-        if let Some(s) = &self.shutter {
-            shot.push(s.clone());
-        }
-        if let Some(i) = &self.iso {
-            shot.push(i.clone());
-        }
-        if !shot.is_empty() {
-            rows.push(("Exposure", shot.join("  ·  ")));
-        }
-        if let Some(d) = &self.date_taken {
-            rows.push(("Taken", d.clone()));
-        }
-        rows
-    }
-
-    pub fn inline_summary(&self) -> Option<String> {
+    fn exposure_parts(&self) -> Vec<String> {
         let mut parts = Vec::new();
         if let Some(f) = &self.focal_length {
             parts.push(f.clone());
@@ -76,6 +46,29 @@ impl ExifInfo {
         if let Some(i) = &self.iso {
             parts.push(i.clone());
         }
+        parts
+    }
+
+    pub fn hud_rows(&self) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        if let Some(c) = &self.camera {
+            rows.push(("Camera", c.clone()));
+        }
+        if let Some(l) = &self.lens {
+            rows.push(("Lens", l.clone()));
+        }
+        let shot = self.exposure_parts();
+        if !shot.is_empty() {
+            rows.push(("Exposure", shot.join("  ·  ")));
+        }
+        if let Some(d) = &self.date_taken {
+            rows.push(("Taken", d.clone()));
+        }
+        rows
+    }
+
+    pub fn inline_summary(&self) -> Option<String> {
+        let parts = self.exposure_parts();
         if parts.is_empty() {
             self.camera.clone()
         } else {
@@ -101,14 +94,19 @@ fn format_camera(make: Option<&str>, model: Option<&str>) -> Option<String> {
     }
 }
 
-fn format_shutter(n: u32, d: u32) -> Option<String> {
+fn format_ratio_trim(n: u32, d: u32) -> Option<(f64, String)> {
     if d == 0 || n == 0 {
         return None;
     }
     let val = n as f64 / d as f64;
+    let s = format!("{val:.1}");
+    Some((val, s.trim_end_matches(".0").to_string()))
+}
+
+fn format_shutter(n: u32, d: u32) -> Option<String> {
+    let (val, trimmed) = format_ratio_trim(n, d)?;
     if val >= 0.5 {
-        let s = format!("{val:.1}");
-        Some(format!("{}s", s.trim_end_matches(".0")))
+        Some(format!("{trimmed}s"))
     } else {
         let inv = (d as f64 / n as f64).round() as u64;
         if inv >= 2 {
@@ -120,21 +118,13 @@ fn format_shutter(n: u32, d: u32) -> Option<String> {
 }
 
 fn format_aperture(n: u32, d: u32) -> Option<String> {
-    if d == 0 || n == 0 {
-        return None;
-    }
-    let v = n as f64 / d as f64;
-    let s = format!("{v:.1}");
-    Some(format!("f/{}", s.trim_end_matches(".0")))
+    let (_, trimmed) = format_ratio_trim(n, d)?;
+    Some(format!("f/{trimmed}"))
 }
 
 fn format_focal(n: u32, d: u32) -> Option<String> {
-    if d == 0 || n == 0 {
-        return None;
-    }
-    let v = n as f64 / d as f64;
-    let s = format!("{v:.1}");
-    Some(format!("{}mm", s.trim_end_matches(".0")))
+    let (_, trimmed) = format_ratio_trim(n, d)?;
+    Some(format!("{trimmed}mm"))
 }
 
 fn format_date(raw: &str) -> Option<String> {
@@ -142,12 +132,13 @@ fn format_date(raw: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    // EXIF dates look like "YYYY:MM:DD HH:MM:SS"
-    if s.len() >= 16 && s.as_bytes().get(4) == Some(&b':') && s.as_bytes().get(7) == Some(&b':') {
-        let mut out = s[..16].to_string();
-        out.replace_range(4..5, "-");
-        out.replace_range(7..8, "-");
-        return Some(out);
+    // EXIF dates look like "YYYY:MM:DD HH:MM:SS" — use char-safe taking so
+    // non-ASCII strings with multibyte chars near byte 16 never panic.
+    let mut head: String = s.chars().take(16).collect();
+    if head.as_bytes().get(..10).is_some_and(|p| p.is_ascii() && p[4] == b':' && p[7] == b':') {
+        head.replace_range(4..5, "-");
+        head.replace_range(7..8, "-");
+        return Some(head);
     }
     Some(s.to_string())
 }
@@ -502,14 +493,40 @@ mod tests {
 
     #[test]
     fn raw_sample_metadata_reads_without_decoding_sensor() {
-        let p = Path::new(r"Z:\hermes\projects\picoSun2\testdata\sample.arw");
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/sample.arw");
         if !p.exists() {
             return;
         }
         let t0 = std::time::Instant::now();
-        let info = read_exif_info(p, true);
+        let info = read_exif_info(&p, true);
         let ms = t0.elapsed().as_millis();
         eprintln!("sample.arw exif ({ms}ms): {info:?}");
         assert!(info.camera.is_some());
+    }
+
+    #[test]
+    fn exposure_formatters_handle_edge_values() {
+        assert_eq!(format_shutter(0, 100), None);
+        assert_eq!(format_shutter(1, 0), None);
+        assert_eq!(format_shutter(1, 250).as_deref(), Some("1/250s"));
+        assert_eq!(format_shutter(2, 1).as_deref(), Some("2s"));
+        assert_eq!(format_shutter(5, 10).as_deref(), Some("0.5s"));
+        assert_eq!(format_shutter(4, 10).as_deref(), Some("1/3s"));
+
+        assert_eq!(format_aperture(28, 10).as_deref(), Some("f/2.8"));
+        assert_eq!(format_aperture(40, 10).as_deref(), Some("f/4"));
+        assert_eq!(format_focal(50, 1).as_deref(), Some("50mm"));
+    }
+
+    #[test]
+    fn format_date_handles_multibyte_without_panic() {
+        assert_eq!(
+            format_date("2026:12:20 14:30:05").as_deref(),
+            Some("2026-12-20 14:30")
+        );
+        // Multibyte char crossing byte index 16 used to panic on s[..16]
+        assert_eq!(format_date("2026:12:20 14:3ü").as_deref(), Some("2026-12-20 14:3ü"));
+        assert_eq!(format_date("2026:12:20 14:🚀extra").as_deref(), Some("2026-12-20 14:🚀e"));
+        assert_eq!(format_date("   "), None);
     }
 }

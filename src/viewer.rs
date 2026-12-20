@@ -185,6 +185,25 @@ enum DialogResult {
     SaveAs(Option<PathBuf>),
 }
 
+enum BgResult {
+    Saved {
+        src: Option<PathBuf>,
+        target: PathBuf,
+        baked: Arc<DynamicImage>,
+        overwrote: bool,
+        res: Result<(), String>,
+    },
+    Deleted {
+        path: PathBuf,
+        name: String,
+        res: Result<(), String>,
+    },
+    Copied(Result<(), String>),
+    PastedPath(PathBuf),
+    PastedImage(Arc<DynamicImage>, egui::ColorImage),
+    Noop,
+}
+
 pub struct App {
     folder: Vec<PathBuf>,
     index: usize,
@@ -223,9 +242,11 @@ pub struct App {
     info_size: u64, // file size for the info bar: stat once, not per frame
     show_info: bool,
     exif: Option<(PathBuf, ExifInfo)>,
+    exif_pending: HashSet<PathBuf>,
     exif_tx: Sender<(PathBuf, ExifInfo)>,
     exif_rx: Receiver<(PathBuf, ExifInfo)>,
     anim: Option<AnimData>,
+    anim_pending: HashSet<PathBuf>,
     anim_tx: Sender<(PathBuf, Vec<(egui::ColorImage, Duration)>)>,
     anim_rx: Receiver<(PathBuf, Vec<(egui::ColorImage, Duration)>)>,
     confirm_delete: Option<PathBuf>,
@@ -233,6 +254,9 @@ pub struct App {
     dialog_open: bool,
     dialog_tx: Sender<DialogResult>,
     dialog_rx: Receiver<DialogResult>,
+    bg_ops: usize,
+    bg_tx: Sender<BgResult>,
+    bg_rx: Receiver<BgResult>,
     clipboard_img: Option<Arc<DynamicImage>>,
     last_title: String,
     last_ctx: Option<egui::Context>, // stashed each update for retexture()
@@ -254,6 +278,7 @@ impl App {
         let (exif_tx, exif_rx) = channel();
         let (anim_tx, anim_rx) = channel();
         let (dialog_tx, dialog_rx) = channel();
+        let (bg_tx, bg_rx) = channel();
         let mut app = Self {
             folder: vec![],
             index: 0,
@@ -288,9 +313,11 @@ impl App {
             info_size: 0,
             show_info: false,
             exif: None,
+            exif_pending: HashSet::new(),
             exif_tx,
             exif_rx,
             anim: None,
+            anim_pending: HashSet::new(),
             anim_tx,
             anim_rx,
             confirm_delete: None,
@@ -298,6 +325,9 @@ impl App {
             dialog_open: false,
             dialog_tx,
             dialog_rx,
+            bg_ops: 0,
+            bg_tx,
+            bg_rx,
             clipboard_img: None,
             last_title: String::from("picoSun2"),
             last_ctx: None,
@@ -354,6 +384,8 @@ impl App {
         self.queued_tiles.clear(); // new folder: in-flight queues are stale
         self.inflight_tiles.clear();
         self.prefetching.clear();
+        self.exif_pending.clear();
+        self.anim_pending.clear();
     }
 
     /// Explicit open (arg, double-click, drop): instant-first.
@@ -405,27 +437,48 @@ impl App {
     }
 
     fn queue_exif(&mut self, p: PathBuf) {
-        if self.exif.as_ref().is_some_and(|(q, _)| q == &p) {
+        if self.exif.as_ref().is_some_and(|(q, _)| q == &p)
+            || !self.exif_pending.insert(p.clone())
+        {
             return;
         }
+        static EXIF_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+        let pool = EXIF_POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .thread_name(|i| format!("p2-exif-{i}"))
+                .build()
+                .unwrap_or_else(|e| {
+                    eprintln!("exif pool build failed ({e}); 1-thread fallback");
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(1)
+                        .build()
+                        .unwrap_or_else(|_| panic!("exif pool"))
+                })
+        });
         let tx = self.exif_tx.clone();
         let raw = is_raw(&p);
-        std::thread::spawn(move || {
+        let wake = self.last_ctx.clone();
+        pool.spawn(move || {
             let info = read_exif_info(&p, raw);
             let _ = tx.send((p, info));
+            if let Some(c) = wake {
+                c.request_repaint();
+            }
         });
     }
 
     fn queue_anim(&mut self, p: PathBuf) {
-        if !maybe_animated(&p) {
+        if !maybe_animated(&p) || !self.anim_pending.insert(p.clone()) {
             return;
         }
         let tx = self.anim_tx.clone();
+        let wake = self.last_ctx.clone();
         std::thread::spawn(move || {
-            if let Some(frames) = decode_anim_frames(&p) {
-                if frames.len() >= 2 {
-                    let _ = tx.send((p, frames));
-                }
+            let frames = decode_anim_frames(&p).unwrap_or_default();
+            let _ = tx.send((p, frames));
+            if let Some(c) = wake {
+                c.request_repaint();
             }
         });
     }
@@ -633,11 +686,13 @@ impl App {
             }
         }
         while let Ok((path, info)) = self.exif_rx.try_recv() {
+            self.exif_pending.remove(&path);
             if self.current() == Some(path.as_path()) {
                 self.exif = Some((path, info));
             }
         }
         while let Ok((path, frames)) = self.anim_rx.try_recv() {
+            self.anim_pending.remove(&path);
             if self.current() == Some(path.as_path()) && frames.len() >= 2 {
                 let first_delay = frames[0].1;
                 let built: Vec<AnimFrame> = frames
@@ -674,6 +729,103 @@ impl App {
                 DialogResult::Open(Some(p)) => self.open(&p.to_string_lossy()),
                 DialogResult::SaveAs(Some(target)) => self.save_to_explicit_target(&target),
                 DialogResult::Open(None) | DialogResult::SaveAs(None) => {}
+            }
+        }
+        while let Ok(res) = self.bg_rx.try_recv() {
+            self.bg_ops = self.bg_ops.saturating_sub(1);
+            match res {
+                BgResult::Saved {
+                    src,
+                    target,
+                    baked,
+                    overwrote,
+                    res,
+                } => match res {
+                    Ok(_) => {
+                        if overwrote && src.as_deref() == Some(target.as_path()) {
+                            let _ = std::fs::remove_file(cache_thumb(&target));
+                            pixel_cache_put(target.clone(), baked);
+                            self.master_tex.retain(|(q, _)| q != &target);
+                            if self.current() == Some(target.as_path()) {
+                                self.rot = 0;
+                                self.flipped = false;
+                                self.enh = false;
+                                self.retexture();
+                            }
+                            self.set_toast("Saved");
+                        } else {
+                            let fname = target.file_name().unwrap_or_default().to_string_lossy();
+                            self.set_toast(format!("Saved {fname}"));
+                            if let Some(dir_cur) = self.current().and_then(|p| p.parent()) {
+                                if target.parent() == Some(dir_cur) {
+                                    if let Some(c) = self.current().map(|p| p.to_path_buf()) {
+                                        self.rescan(&c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        p2trace(&format!("save failed: {e}"));
+                        self.error = Some(format!("save failed: {e}"));
+                    }
+                },
+                BgResult::Deleted { path, name, res } => match res {
+                    Ok(_) => {
+                        drop_cache_for(&path);
+                        self.thumbs.remove(&path);
+                        self.queued_tiles.remove(&path);
+                        self.inflight_tiles.remove(&path);
+                        self.prefetching.remove(&path);
+                        self.master_tex.retain(|(q, _)| q != &path);
+                        if let Ok(mut pc) = pixel_cache().lock() {
+                            pc.remove(&path);
+                        }
+                        if let Ok(mut lc) = lut_cache().lock() {
+                            lc.retain(|(q, _)| q != &path);
+                        }
+                        if let Some(pos) = self.folder.iter().position(|p| p == &path) {
+                            self.folder.remove(pos);
+                            if self.folder.is_empty() {
+                                self.index = 0;
+                                self.tex = None;
+                                self.prev_tex = None;
+                                self.fade = None;
+                                self.decoding = None;
+                                self.exif = None;
+                                self.anim = None;
+                                self.slideshow = None;
+                                self.info_size = 0;
+                            } else {
+                                self.index = next_index_after_delete(pos, self.folder.len());
+                                self.show_current();
+                            }
+                        }
+                        self.set_toast(format!("Moved {name} to Recycle Bin"));
+                    }
+                    Err(e) => self.error = Some(e),
+                },
+                BgResult::Copied(res) => match res {
+                    Ok(_) => self.set_toast("Copied image"),
+                    Err(e) => self.error = Some(format!("clipboard failed: {e}")),
+                },
+                BgResult::PastedPath(p) => self.open(&p.to_string_lossy()),
+                BgResult::PastedImage(dyn_img, cimg) => {
+                    self.reset_photo_state();
+                    self.error = None;
+                    self.decoding = None;
+                    self.exif = None;
+                    self.info_size = 0;
+                    self.clipboard_img = Some(dyn_img);
+                    if !self.zoom.locked {
+                        self.set_mode(ZoomMode::Fit);
+                    }
+                    self.prev_tex = self.tex.take();
+                    self.tex = Some(ctx.load_texture("clipboard", cimg, master_tex_opts()));
+                    self.fade = Some(Instant::now());
+                    self.set_toast("Pasted clipboard image");
+                }
+                BgResult::Noop => {}
             }
         }
     }
@@ -1779,20 +1931,19 @@ fn display_to_src(u: f32, v: f32, rot: u8, flipped: bool, sw: u32, sh: u32) -> (
     (sx.clamp(0, sw - 1) as u32, sy.clamp(0, sh - 1) as u32)
 }
 
+fn bake_image(img: &DynamicImage, rot: u8, flipped: bool, enh: bool) -> DynamicImage {
+    let out = apply_xform(img, rot, flipped);
+    if enh {
+        apply_lut_owned(out, &enhance_lut(img))
+    } else {
+        out
+    }
+}
+
 impl App {
     /// Any edit in flight that the on-screen pixels carry (rotate/flip/enhance).
     fn edits(&self) -> bool {
         self.rot != 0 || self.flipped || self.enh
-    }
-
-    /// The on-screen pixels: master → rot/flip → auto-enhance.
-    fn bake(&self, img: &DynamicImage) -> DynamicImage {
-        let out = apply_xform(img, self.rot, self.flipped);
-        if self.enh {
-            apply_lut_owned(out, &enhance_lut(img))
-        } else {
-            out
-        }
     }
 
     /// Non-blocking master lookup: returns clipboard or in-memory cached master,
@@ -1834,56 +1985,51 @@ impl App {
         let Some((maybe_src_path, img)) = self.current_master_cached_or_fast() else {
             return;
         };
-        let out = if self.edits() {
-            self.bake(&img)
-        } else {
-            (*img).clone()
-        };
-        p2trace(&format!(
-            "save: rot={} flip={} enh={} {}x{} -> {}",
-            self.rot,
-            self.flipped,
-            self.enh,
-            out.width(),
-            out.height(),
-            target.display()
-        ));
-        match save_image(&out, target) {
-            Ok(_) => {
-                if maybe_src_path.as_deref() == Some(target) {
-                    let path = target.to_path_buf();
-                    if is_heavy_cache_format(&path) {
-                        save_to_disk_cache(&path, &out);
-                        save_cache_meta(&path);
-                    } else {
-                        drop_cache_for(&path);
-                    }
-                    let _ = std::fs::remove_file(cache_thumb(&path));
-                    pixel_cache_put(path.clone(), Arc::new(out));
-                    self.master_tex.retain(|(q, _)| q != &path);
-                    self.rot = 0;
-                    self.flipped = false;
-                    self.enh = false;
-                    self.retexture();
-                    self.set_toast("Saved");
+        let rot = self.rot;
+        let flipped = self.flipped;
+        let enh = self.enh;
+        let edits = self.edits();
+        let target = target.to_path_buf();
+        let overwrote = maybe_src_path.as_deref() == Some(target.as_path());
+        self.bg_ops += 1;
+        self.set_toast("Saving…");
+        let tx = self.bg_tx.clone();
+        let wake = self.last_ctx.clone();
+        std::thread::spawn(move || {
+            let baked = if edits {
+                Arc::new(bake_image(&img, rot, flipped, enh))
+            } else {
+                img
+            };
+            p2trace(&format!(
+                "save: rot={} flip={} enh={} {}x{} -> {}",
+                rot,
+                flipped,
+                enh,
+                baked.width(),
+                baked.height(),
+                target.display()
+            ));
+            let res = save_image(&baked, &target).map_err(|e| e.to_string());
+            if res.is_ok() && overwrote {
+                if is_heavy_cache_format(&target) {
+                    save_to_disk_cache(&target, &baked);
+                    save_cache_meta(&target);
                 } else {
-                    let fname = target.file_name().unwrap_or_default().to_string_lossy();
-                    self.set_toast(format!("Saved {fname}"));
-                    if let Some(dir_cur) = self.current().and_then(|p| p.parent()) {
-                        if target.parent() == Some(dir_cur) {
-                            let cur = self.current().map(|p| p.to_path_buf());
-                            if let Some(c) = cur {
-                                self.rescan(&c);
-                            }
-                        }
-                    }
+                    drop_cache_for(&target);
                 }
             }
-            Err(e) => {
-                p2trace(&format!("save failed: {e}"));
-                self.error = Some(format!("save failed: {e}"));
+            let _ = tx.send(BgResult::Saved {
+                src: maybe_src_path,
+                target,
+                baked,
+                overwrote,
+                res,
+            });
+            if let Some(c) = wake {
+                c.request_repaint();
             }
-        }
+        });
     }
 
     /// Resize the master in place (factor <1 shrinks), save, refresh cache.
@@ -1989,37 +2135,57 @@ impl App {
         });
     }
 
+    fn build_cimg(&self, maybe_path: Option<&Path>, img: &DynamicImage) -> egui::ColorImage {
+        if self.edits() {
+            let lut = self.enh.then(|| match maybe_path {
+                Some(p) => enhance_lut_for(p, img),
+                None => enhance_lut(img),
+            });
+            bake_color_lut(img, self.rot, self.flipped, lut.as_ref())
+        } else {
+            to_color_image(img)
+        }
+    }
+
     fn copy_image_to_clipboard(&mut self) {
         let Some((maybe_path, img)) = self.current_master_cached_or_fast() else {
             return;
         };
-        let cimg = if self.edits() {
-            let lut = self.enh.then(|| match &maybe_path {
-                Some(p) => enhance_lut_for(p, &img),
-                None => enhance_lut(&img),
-            });
-            bake_color_lut(&img, self.rot, self.flipped, lut.as_ref())
-        } else {
-            to_color_image(&img)
-        };
-        let mut rgba = Vec::with_capacity(cimg.pixels.len() * 4);
-        for px in &cimg.pixels {
-            rgba.extend_from_slice(&px.to_srgba_unmultiplied());
-        }
-        match arboard::Clipboard::new() {
-            Ok(mut cb) => {
-                let data = arboard::ImageData {
-                    width: cimg.size[0],
-                    height: cimg.size[1],
-                    bytes: std::borrow::Cow::Owned(rgba),
-                };
-                match cb.set_image(data) {
-                    Ok(_) => self.set_toast("Copied image"),
-                    Err(e) => self.error = Some(format!("clipboard failed: {e}")),
-                }
+        let rot = self.rot;
+        let flipped = self.flipped;
+        let enh = self.enh;
+        let edits = self.edits();
+        self.bg_ops += 1;
+        let tx = self.bg_tx.clone();
+        let wake = self.last_ctx.clone();
+        std::thread::spawn(move || {
+            let cimg = if edits {
+                let lut = enh.then(|| match maybe_path.as_deref() {
+                    Some(p) => enhance_lut_for(p, &img),
+                    None => enhance_lut(&img),
+                });
+                bake_color_lut(&img, rot, flipped, lut.as_ref())
+            } else {
+                to_color_image(&img)
+            };
+            let mut rgba = Vec::with_capacity(cimg.pixels.len() * 4);
+            for px in &cimg.pixels {
+                rgba.extend_from_slice(&px.to_srgba_unmultiplied());
             }
-            Err(e) => self.error = Some(format!("clipboard failed: {e}")),
-        }
+            let res = arboard::Clipboard::new()
+                .and_then(|mut cb| {
+                    cb.set_image(arboard::ImageData {
+                        width: cimg.size[0],
+                        height: cimg.size[1],
+                        bytes: std::borrow::Cow::Owned(rgba),
+                    })
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgResult::Copied(res));
+            if let Some(c) = wake {
+                c.request_repaint();
+            }
+        });
     }
 
     fn copy_path_to_clipboard(&mut self) {
@@ -2033,42 +2199,40 @@ impl App {
     }
 
     fn paste_from_clipboard(&mut self) {
-        let Ok(mut cb) = arboard::Clipboard::new() else { return };
-        if let Ok(txt) = cb.get_text() {
-            let trimmed = txt.trim().trim_matches('"');
-            if !trimmed.is_empty() {
-                let p = Path::new(trimmed);
-                if p.is_file() && is_image(p) {
-                    self.open(trimmed);
-                    return;
+        self.bg_ops += 1;
+        let tx = self.bg_tx.clone();
+        let wake = self.last_ctx.clone();
+        std::thread::spawn(move || {
+            let mut out = BgResult::Noop;
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                if let Ok(txt) = cb.get_text() {
+                    let trimmed = txt.trim().trim_matches('"');
+                    if !trimmed.is_empty() {
+                        let p = Path::new(trimmed);
+                        if p.is_file() && is_image(p) {
+                            out = BgResult::PastedPath(p.to_path_buf());
+                        }
+                    }
+                }
+                if matches!(out, BgResult::Noop) {
+                    if let Ok(img_data) = cb.get_image() {
+                        if let Some(rgba) = image::RgbaImage::from_raw(
+                            img_data.width as u32,
+                            img_data.height as u32,
+                            img_data.bytes.into_owned(),
+                        ) {
+                            let dyn_img = Arc::new(DynamicImage::ImageRgba8(rgba));
+                            let cimg = to_color_image(&dyn_img);
+                            out = BgResult::PastedImage(dyn_img, cimg);
+                        }
+                    }
                 }
             }
-        }
-        if let Ok(img_data) = cb.get_image() {
-            if let Some(rgba) = image::RgbaImage::from_raw(
-                img_data.width as u32,
-                img_data.height as u32,
-                img_data.bytes.into_owned(),
-            ) {
-                let dyn_img = Arc::new(DynamicImage::ImageRgba8(rgba));
-                self.reset_photo_state();
-                self.error = None;
-                self.decoding = None;
-                self.exif = None;
-                self.info_size = 0;
-                self.clipboard_img = Some(Arc::clone(&dyn_img));
-                if !self.zoom.locked {
-                    self.set_mode(ZoomMode::Fit);
-                }
-                if let Some(ctx) = self.ctx() {
-                    let cimg = to_color_image(&dyn_img);
-                    self.prev_tex = self.tex.take();
-                    self.tex = Some(ctx.load_texture("clipboard", cimg, master_tex_opts()));
-                    self.fade = Some(Instant::now());
-                }
-                self.set_toast("Pasted clipboard image");
+            let _ = tx.send(out);
+            if let Some(c) = wake {
+                c.request_repaint();
             }
-        }
+        });
     }
 
     fn confirm_and_delete_current(&mut self) {
@@ -2078,40 +2242,17 @@ impl App {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        if let Err(e) = win32::move_to_recycle_bin(&path) {
-            self.error = Some(e);
-            return;
-        }
-        drop_cache_for(&path);
-        self.thumbs.remove(&path);
-        self.queued_tiles.remove(&path);
-        self.inflight_tiles.remove(&path);
-        self.prefetching.remove(&path);
-        self.master_tex.retain(|(q, _)| q != &path);
-        if let Ok(mut pc) = pixel_cache().lock() {
-            pc.remove(&path);
-        }
-        if let Ok(mut lc) = lut_cache().lock() {
-            lc.retain(|(q, _)| q != &path);
-        }
-        if let Some(pos) = self.folder.iter().position(|p| p == &path) {
-            self.folder.remove(pos);
-            if self.folder.is_empty() {
-                self.index = 0;
-                self.tex = None;
-                self.prev_tex = None;
-                self.fade = None;
-                self.decoding = None;
-                self.exif = None;
-                self.anim = None;
-                self.slideshow = None;
-                self.info_size = 0;
-            } else {
-                self.index = next_index_after_delete(pos, self.folder.len());
-                self.show_current();
+        self.bg_ops += 1;
+        self.set_toast(format!("Deleting {name}…"));
+        let tx = self.bg_tx.clone();
+        let wake = self.last_ctx.clone();
+        std::thread::spawn(move || {
+            let res = win32::move_to_recycle_bin(&path);
+            let _ = tx.send(BgResult::Deleted { path, name, res });
+            if let Some(c) = wake {
+                c.request_repaint();
             }
-        }
-        self.set_toast(format!("Moved {name} to Recycle Bin"));
+        });
     }
 
     fn sync_title(&mut self, ctx: &egui::Context) {
@@ -2175,15 +2316,7 @@ impl App {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "clipboard".to_string());
-        let cimg = if self.edits() {
-            let lut = self.enh.then(|| match &maybe_path {
-                Some(p) => enhance_lut_for(p, &master),
-                None => enhance_lut(&master),
-            });
-            bake_color_lut(&master, self.rot, self.flipped, lut.as_ref())
-        } else {
-            to_color_image(&master)
-        };
+        let cimg = self.build_cimg(maybe_path.as_deref(), &master);
         p2trace(&format!(
             "retexture: rot={} flip={} enh={} -> {}x{} ctx={} {}ms",
             self.rot,
@@ -2731,7 +2864,13 @@ impl eframe::App for App {
         if self.banked != 0 {
             ctx.request_repaint_after(SETTLE + Duration::from_millis(32));
         }
-        if self.decoding.is_some() || !self.inflight_tiles.is_empty() || self.dialog_open {
+        if self.decoding.is_some()
+            || !self.inflight_tiles.is_empty()
+            || self.dialog_open
+            || !self.exif_pending.is_empty()
+            || !self.anim_pending.is_empty()
+            || self.bg_ops > 0
+        {
             ctx.request_repaint_after(Duration::from_millis(24));
         }
     }

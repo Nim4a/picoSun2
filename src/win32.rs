@@ -76,7 +76,48 @@ const FO_DELETE: u32 = 0x0003;
 const FOF_SILENT: u16 = 0x0004;
 const FOF_NOCONFIRMATION: u16 = 0x0010;
 const FOF_ALLOWUNDO: u16 = 0x0040;
-const FOF_NOERRORUI: u16 = 0x0400;
+const FOF_WANTNUKEWARNING: u16 = 0x4000;
+
+fn strip_extended_prefix(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+fn build_ofn(
+    filter: &[u16],
+    filter_index: u32,
+    file_buf: &mut [u16],
+    init_dir: Option<&Vec<u16>>,
+    title: &[u16],
+    def_ext: Option<&Vec<u16>>,
+    flags: u32,
+) -> OpenFileNameW {
+    OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: 0,
+        h_instance: 0,
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: filter_index,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: init_dir.map_or(std::ptr::null(), |v| v.as_ptr()),
+        lpstr_title: title.as_ptr(),
+        flags,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: def_ext.map_or(std::ptr::null(), |v| v.as_ptr()),
+        l_cust_data: 0,
+        lpfn_hook: 0,
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    }
+}
 
 pub fn open_file_dialog(initial_dir: Option<&Path>) -> Option<PathBuf> {
     let filter: Vec<u16> = "Images & RAW\0*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.webp;*.gif;*.bmp;*.tif;*.tiff;*.ico;*.tga;*.qoi;*.avif;*.arw;*.cr2;*.cr3;*.crw;*.nef;*.nrw;*.dng;*.raf;*.orf;*.rw2;*.srw;*.pef\0All Files\0*.*\0\0"
@@ -85,33 +126,17 @@ pub fn open_file_dialog(initial_dir: Option<&Path>) -> Option<PathBuf> {
     let title = wide_z("Open Photo — picoSun2");
     let init_dir = initial_dir
         .filter(|d| d.is_dir())
-        .map(|d| wide_z(&d.to_string_lossy()));
+        .map(|d| wide_z(&strip_extended_prefix(d)));
     let mut file_buf = vec![0u16; 32768];
-    let mut ofn = OpenFileNameW {
-        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
-        hwnd_owner: 0,
-        h_instance: 0,
-        lpstr_filter: filter.as_ptr(),
-        lpstr_custom_filter: std::ptr::null_mut(),
-        n_max_cust_filter: 0,
-        n_filter_index: 1,
-        lpstr_file: file_buf.as_mut_ptr(),
-        n_max_file: file_buf.len() as u32,
-        lpstr_file_title: std::ptr::null_mut(),
-        n_max_file_title: 0,
-        lpstr_initial_dir: init_dir.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-        lpstr_title: title.as_ptr(),
-        flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
-        n_file_offset: 0,
-        n_file_extension: 0,
-        lpstr_def_ext: std::ptr::null(),
-        l_cust_data: 0,
-        lpfn_hook: 0,
-        lp_template_name: std::ptr::null(),
-        pv_reserved: std::ptr::null_mut(),
-        dw_reserved: 0,
-        flags_ex: 0,
-    };
+    let mut ofn = build_ofn(
+        &filter,
+        1,
+        &mut file_buf,
+        init_dir.as_ref(),
+        &title,
+        None,
+        OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+    );
     let ok = unsafe { GetOpenFileNameW(&mut ofn) };
     if ok != 0 {
         let s = from_wide_z(&file_buf);
@@ -131,7 +156,7 @@ pub fn save_file_dialog(suggested: &Path) -> Option<PathBuf> {
     let init_dir = suggested
         .parent()
         .filter(|d| d.is_dir())
-        .map(|d| wide_z(&d.to_string_lossy()));
+        .map(|d| wide_z(&strip_extended_prefix(d)));
     let mut file_buf = vec![0u16; 32768];
     let fname: Vec<u16> = suggested
         .file_name()
@@ -153,31 +178,15 @@ pub fn save_file_dialog(suggested: &Path) -> Option<PathBuf> {
         _ => 1,
     };
 
-    let mut ofn = OpenFileNameW {
-        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
-        hwnd_owner: 0,
-        h_instance: 0,
-        lpstr_filter: filter.as_ptr(),
-        lpstr_custom_filter: std::ptr::null_mut(),
-        n_max_cust_filter: 0,
-        n_filter_index: filter_index,
-        lpstr_file: file_buf.as_mut_ptr(),
-        n_max_file: file_buf.len() as u32,
-        lpstr_file_title: std::ptr::null_mut(),
-        n_max_file_title: 0,
-        lpstr_initial_dir: init_dir.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-        lpstr_title: title.as_ptr(),
-        flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
-        n_file_offset: 0,
-        n_file_extension: 0,
-        lpstr_def_ext: def_ext.as_ptr(),
-        l_cust_data: 0,
-        lpfn_hook: 0,
-        lp_template_name: std::ptr::null(),
-        pv_reserved: std::ptr::null_mut(),
-        dw_reserved: 0,
-        flags_ex: 0,
-    };
+    let mut ofn = build_ofn(
+        &filter,
+        filter_index,
+        &mut file_buf,
+        init_dir.as_ref(),
+        &title,
+        Some(&def_ext),
+        OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
+    );
     let ok = unsafe { GetSaveFileNameW(&mut ofn) };
     if ok != 0 {
         let s = from_wide_z(&file_buf);
@@ -189,13 +198,17 @@ pub fn save_file_dialog(suggested: &Path) -> Option<PathBuf> {
 }
 
 pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
-    let from = wide_zz(&path.to_string_lossy());
+    // SHFileOperationW fails on canonicalized `\\?\` extended-length paths;
+    // FOF_WANTNUKEWARNING ensures Windows warns rather than silently nuking
+    // on drives without a Recycle Bin.
+    let cleaned = strip_extended_prefix(path);
+    let from = wide_zz(&cleaned);
     let mut op = ShFileOpStructW {
         hwnd: 0,
         w_func: FO_DELETE,
         p_from: from.as_ptr(),
         p_to: std::ptr::null(),
-        f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+        f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_WANTNUKEWARNING,
         f_any_operations_aborted: 0,
         h_name_mappings: std::ptr::null_mut(),
         lpsz_progress_title: std::ptr::null(),
@@ -208,9 +221,7 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
 }
 
 pub fn explorer_select_arg(path: &Path) -> String {
-    let p = path.to_string_lossy();
-    let stripped = p.strip_prefix(r"\\?\").unwrap_or(&p);
-    format!("/select,\"{}\"", stripped)
+    format!("/select,\"{}\"", strip_extended_prefix(path))
 }
 
 pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
@@ -252,5 +263,11 @@ mod tests {
             explorer_select_arg(p),
             r#"/select,"Z:\My Photos\shot 01.jpg""#
         );
+    }
+
+    #[test]
+    fn recycle_bin_path_strips_extended_prefix() {
+        let p = Path::new(r"\\?\Z:\My Photos\shot 01.jpg");
+        assert_eq!(strip_extended_prefix(p), r"Z:\My Photos\shot 01.jpg");
     }
 }

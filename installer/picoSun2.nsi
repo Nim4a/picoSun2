@@ -1,7 +1,7 @@
 ; picoSun2 installer — portable app folder -> user-local install
 ; Run: makensis.exe picoSun2.nsi
 !define APP "picoSun2"
-!define VER "2.4.0"
+!define VER "2.4.1"
 !define PUB "Nim4a"
 
 Name "${APP}"
