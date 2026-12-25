@@ -1,8 +1,9 @@
 ; picoSun2 installer — portable app folder -> user-local install
 ; Run: makensis.exe picoSun2.nsi
 !define APP "picoSun2"
-!define VER "2.4.1"
+!define VER "2.5.0"
 !define PUB "Nim4a"
+!define EXE "picosun2.exe"
 
 Name "${APP}"
 OutFile "picoSun2-setup-${VER}.exe"
@@ -29,11 +30,50 @@ Section "Install"
   DeleteRegKey HKCU "Software\picoSun"
   DeleteRegKey HKCU "Software\Classes\picoSun"
   RMDir /r "$LOCALAPPDATA\Programs\picoSun"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\picoSun2"
+
+  # best-effort graceful/forced stop of any running picoSun2 before file writes;
+  # if an elevated instance still holds a lock, rename aside + Delete /REBOOTOK
+  nsExec::ExecToLog 'taskkill /F /IM picosun2.exe'
+  Sleep 250
   SetOutPath "$INSTDIR"
+  Delete "$INSTDIR\${EXE}.old"
+  Delete "$INSTDIR\${EXE}"
+  ${If} ${FileExists} "$INSTDIR\${EXE}"
+    Rename "$INSTDIR\${EXE}" "$INSTDIR\${EXE}.old"
+    Delete /REBOOTOK "$INSTDIR\${EXE}.old"
+  ${EndIf}
+  Delete "$INSTDIR\colorizer\onnxruntime.dll.old"
+  Delete "$INSTDIR\colorizer\onnxruntime.dll"
+  ${If} ${FileExists} "$INSTDIR\colorizer\onnxruntime.dll"
+    Rename "$INSTDIR\colorizer\onnxruntime.dll" "$INSTDIR\colorizer\onnxruntime.dll.old"
+    Delete /REBOOTOK "$INSTDIR\colorizer\onnxruntime.dll.old"
+  ${EndIf}
+  Delete "$INSTDIR\upscaler\vcomp140.dll.old"
+  Delete "$INSTDIR\upscaler\vcomp140.dll"
+  ${If} ${FileExists} "$INSTDIR\upscaler\vcomp140.dll"
+    Rename "$INSTDIR\upscaler\vcomp140.dll" "$INSTDIR\upscaler\vcomp140.dll.old"
+    Delete /REBOOTOK "$INSTDIR\upscaler\vcomp140.dll.old"
+  ${EndIf}
   File "..\target\release\picosun2.exe"
   File "icons\icon_main.ico"
   # per-format icon pack: app icon + one doc icon per family
   File "icons\*.ico"
+  # AI upscaler runtime (upscayl-bin + OpenMP + 4xLSDIRCompactC3 model)
+  SetOutPath "$INSTDIR\upscaler"
+  File "..\upscaler\upscayl-bin.exe"
+  File "..\upscaler\vcomp140.dll"
+  File "..\upscaler\LICENSE-upscayl.txt"
+  SetOutPath "$INSTDIR\upscaler\models"
+  File "..\upscaler\models\4xLSDIRCompactC3.bin"
+  File "..\upscaler\models\4xLSDIRCompactC3.param"
+  # AI photo colorizer runtime (ONNX Runtime + DDColor model)
+  SetOutPath "$INSTDIR\colorizer"
+  File "..\colorizer\onnxruntime.dll"
+  File "..\colorizer\ddcolor-tiny-512-mixed.onnx"
+  File "..\colorizer\LICENSE-onnxruntime.txt"
+  File "..\colorizer\LICENSE-ddcolor.txt"
+  SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   SetOutPath "$INSTDIR"
 
@@ -168,11 +208,17 @@ Section "Install"
   WriteRegStr HKCU "Software\Classes\3gp\OpenWithProgids" "picoSun2.photo" ""
   WriteRegStr HKCU "Software\picoSun2" "AssocVer" "1"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\picoSun2" "DisplayName" "picoSun2 ${VER}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\picoSun2" "DisplayVersion" "${VER}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\picoSun2" "DisplayIcon" "$INSTDIR\${EXE},0"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\picoSun2" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\picoSun2" "UninstallString" '"$INSTDIR\uninstall.exe"'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\picoSun2" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\picoSun2" "Publisher" "${PUB}"
 SectionEnd
 
 Section "Uninstall"
+  nsExec::ExecToLog 'taskkill /F /IM picosun2.exe'
+  Sleep 250
   RMDir /r "$INSTDIR"
   Delete "$DESKTOP\picoSun2.lnk"
   RMDir /r "$SMPROGRAMS\picoSun2"

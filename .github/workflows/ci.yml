@@ -19,6 +19,15 @@ jobs:
       - name: Install mingw-w64
         run: choco install mingw -y
 
+      - name: Fetch DDColor ONNX weights
+        shell: pwsh
+        run: |
+          $dest = "colorizer/ddcolor-tiny-512-mixed.onnx"
+          $expected = "9b1cdc6b006d8802433349f7eebe16ac2a3f86f52d050d6ca5d8abd91c1b1a60"
+          Invoke-WebRequest -Uri "https://huggingface.co/irhamtri/ddcolor-onnx/resolve/main/ddcolor-tiny-512-mixed.onnx" -OutFile $dest
+          $actual = (Get-FileHash $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "DDColor SHA256 mismatch: $actual != $expected" }
+
       - name: Build
         run: cargo build --release
 
@@ -29,4 +38,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: picosun2
-          path: target/release/picosun2.exe
+          path: |
+            target/release/picosun2.exe
+            upscaler/**
+            colorizer/**

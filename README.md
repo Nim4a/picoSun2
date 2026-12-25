@@ -41,11 +41,18 @@ A fast, minimal photo viewer for Windows. Built with Rust and egui.
 - `Ctrl+C` copies rendered image, `Ctrl+Shift+C` copies file path, `Ctrl+V` pastes image or path
 - `Ctrl+O` opens file dialog, `Ctrl+E` reveals in Explorer, `Del` moves to Recycle Bin (with confirmation)
 - `Ctrl+S` saves edits into the file, `Ctrl+Shift+S` opens Save As (a RAW, or a format this build cannot re-encode, saves `<name>_edited.jpg` beside it)
-- Top-right chips: fullscreen toggle, close, ↺/↻ rotate, sun auto-enhance
+- Top-right chips: fullscreen toggle, close, auto colorize & enhance, AI upscale (next to auto-enhance), ↺/↻ rotate, sun auto-enhance
+- `U` AI-upscales the photo (auto 4× for small photos, 2× for larger ones; `Shift+U` forces 4×) and saves `<name>_upscaled.<ext>` right next to the original without losing quality or blocking the UI
+- `C` auto-detects monochrome/sepia vs. already-colored photos: monochrome/sepia photos are upscaled & colorized with AI (`<name>_colorized.<ext>`), while color photos are enhanced/upscaled only (`<name>_enhanced.<ext>`) without altering their natural colors
 
 **Open with**
 - Registered as OpenWith for all photo and RAW formats
 - Never hijacks your default apps
+
+## What's new in 2.5.0
+
+- **Offline AI Upscaler (`U` / `Shift+U` / top-right chip):** Integrated `upscayl-bin.exe` with the `4xLSDIRCompactC3` Vulkan model (`2×` for larger photos, `4×` for `≤960 px` or `Shift+U`, max `16384 px`) — runs off the UI thread with `CREATE_NO_WINDOW`, preserves rotation/flip/enhance edits and alpha/format, and saves `<name>_upscaled.<ext>` right next to the source photo without clobbering existing files.
+- **Automatic AI Colorize + Quality Restore (`C` / `Shift+C` / split-circle chip):** Automatically classifies monochrome, JPEG-noisy B&W, sepia, and single-tint photos vs. already-colored images (`3×3` block opponent-PCA + circular hue spread). Monochrome/sepia photos are upscaled for razor-sharp detail and colorized locally with `DDColor` (`ddcolor-tiny-512-mixed.onnx` via `onnxruntime.dll` C ABI + separable L-guided chroma upsampling, saving `<name>_colorized.<ext>`); full-color photos skip re-colorization and are enhanced/upscaled only (`<name>_enhanced.<ext>`).
 
 ## What's new in 2.4.1
 
@@ -77,9 +84,9 @@ A fast, minimal photo viewer for Windows. Built with Rust and egui.
 
 ## Install
 
-Download `picoSun2-setup-2.4.1.exe` from the [latest release](https://github.com/Nim4a/picoSun2/releases/latest).
+Download `picoSun2-setup-2.5.0.exe` from the [latest release](https://github.com/Nim4a/picoSun2/releases/latest).
 
-Or grab the portable `picosun2.exe` directly.
+Or grab the portable `picoSun2-v2.5.0-portable.zip` (or standalone `picosun2.exe`) directly.
 
 ## Cache
 
@@ -97,6 +104,8 @@ Requires Rust and the w64devkit toolchain.
 ```
 cargo build --release
 ```
+
+The AI colorizer requires `ddcolor-tiny-512-mixed.onnx` inside `colorizer/` (included automatically in the release installer and portable zip; for local dev builds, download it from `https://huggingface.co/irhamtri/ddcolor-onnx/resolve/main/ddcolor-tiny-512-mixed.onnx`).
 
 The installer requires NSIS:
 
@@ -151,11 +160,18 @@ MIT
 - `Ctrl+C` کپی عکس، `Ctrl+Shift+C` کپی مسیر فایل، `Ctrl+V` پیست عکس یا مسیر
 - `Ctrl+O` باز کردن فایل، `Ctrl+E` نمایش فایل در Explorer، `Del` انتقال ایمن به سطل زباله (با تأیید)
 - `Ctrl+S` ذخیره، `Ctrl+Shift+S` ذخیره با نام جدید (برای RAW فایل `_edited.jpg` کنارش ذخیره می‌شود)
-- دکمه‌های بالا-راست: تغییر وضعیت فول‌اسکرین، بستن، ↺/↻ چرخش، خورشید بهبود خودکار
+- دکمه‌های بالا-راست: تغییر وضعیت فول‌اسکرین، بستن، رنگ‌آمیزی و افزایش کیفیت خودکار (کنار Upscale)، بزرگ‌نمایی هوشمند Upscale (کنار بهبود خودکار)، ↺/↻ چرخش، خورشید بهبود خودکار
+- `U` بزرگ‌نمایی باکیفیت عکس بدون افت کیفیت (به‌صورت خودکار ۴× برای عکس‌های کوچک و ۲× برای عکس‌های بزرگ‌تر؛ `Shift+U` برای ۴×) و ذخیره کنار عکس اصلی با نام `<name>_upscaled.<ext>` بدون کند شدن رابط کاربری
+- `C` تشخیص خودکار عکس سیاه‌وسفید/سپیا از عکس رنگی: اگر عکس سیاه‌وسفید یا تک‌فام باشد هم رنگی و هم باکیفیت می‌شود (`<name>_colorized.<ext>`)، و اگر از قبل رنگی باشد صرفاً کیفیت و وضوحش افزایش می‌یابد (`<name>_enhanced.<ext>`) بدون تغییر رنگ‌های طبیعی عکس
 
 **Open with**
 - به‌عنوان OpenWith برای همهٔ فرمت‌های عکس و RAW ثبت می‌شود
 - هرگز برنامهٔ پیش‌فرض شما را عوض نمی‌کند
+
+## تغییرات نسخه ۲.۵.۰
+
+- **بزرگ‌نمایی و ارتقای کیفیت آفلاین (`U` / `Shift+U` / دکمه بالا-راست):** اجرای محلی `upscayl-bin.exe` با مدل `4xLSDIRCompactC3` روی Vulkan (۲× برای عکس‌های بزرگ و ۴× برای `≤960 px` یا `Shift+U` تا سقف `16384 px`) در ترد پس‌زمینه بدون باز شدن کنسول، با حفظ ویرایش‌های چرخش/آینه/بهبود و ذخیره کنار عکس اصلی (`<name>_upscaled.<ext>`).
+- **رنگ‌آمیزی + افزایش کیفیت خودکار (`C` / `Shift+C` / دکمه دو‌نیمه رنگی):** تشخیص هوشمند عکس‌های سیاه‌وسفید، قدیمی یا تک‌فام/سپیا از عکس‌های رنگی واقعی؛ عکس‌های سیاه‌وسفید/سپیا ابتدا باکیفیت شده و سپس به‌صورت کاملاً محلی با `DDColor` (`ddcolor-tiny-512-mixed.onnx` روی `onnxruntime.dll`) و فیلتر هدایت‌شده لبه رنگ‌آمیزی می‌شوند (`<name>_colorized.<ext>`)، و عکس‌های رنگی صرفاً افزایش کیفیت می‌گیرند (`<name>_enhanced.<ext>`) بدون تغییر رنگ طبیعی.
 
 ## تغییرات نسخه ۲.۴.۱
 
@@ -187,9 +203,9 @@ MIT
 
 ### نصب
 
-`picoSun2-setup-2.4.1.exe` را از [آخرین ریلیز](https://github.com/Nim4a/picoSun2/releases/latest) دانلود کنید.
+`picoSun2-setup-2.5.0.exe` را از [آخرین ریلیز](https://github.com/Nim4a/picoSun2/releases/latest) دانلود کنید.
 
-یا مستقیماً `picosun2.exe` قابل‌حمل را بردارید.
+یا مستقیماً `picoSun2-v2.5.0-portable.zip` (یا `picosun2.exe` قابل‌حمل) را بردارید.
 
 ### کش
 

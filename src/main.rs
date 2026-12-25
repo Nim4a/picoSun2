@@ -4,7 +4,9 @@
 // GUI app: no console window flashing behind it when launched from Explorer
 #![windows_subsystem = "windows"]
 
+mod colorize;
 mod exif;
+mod upscale;
 mod viewer;
 mod win32;
 

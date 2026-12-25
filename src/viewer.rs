@@ -54,34 +54,38 @@ fn master_tex_opts() -> egui::TextureOptions {
     egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))
 }
 
-/// Geometry of the four floating buttons. Top row: leave fullscreen, close.
-/// Bottom row: rotate counter-clockwise, rotate clockwise.
+/// Geometry of the floating buttons. Top row: leave fullscreen, close.
+/// Bottom row: colorize & enhance, upscale, auto-enhance, rotate counter-clockwise, rotate clockwise.
 ///
 /// `update()` needs the same rects to keep photo clicks off the buttons, so
 /// the geometry lives here instead of inside `paint()`.
-fn chip_rects(area: egui::Rect) -> [egui::Rect; 5] {
+fn chip_rects(area: egui::Rect) -> [egui::Rect; 7] {
     let c2 = area.right() - CHIP_GAP - CHIP_W;
     let c1 = c2 - CHIP_GAP - CHIP_W;
     let c0 = c1 - CHIP_GAP - CHIP_W;
+    let c_up = c0 - CHIP_GAP - CHIP_W;
+    let c_col = c_up - CHIP_GAP - CHIP_W;
     let y2 = CHIP_GAP * 2.0 + CHIP_H;
     let at = |x: f32, y: f32| {
         egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(CHIP_W, CHIP_H))
     };
-    // [leave-fs, close, rot-ccw, rot-cw, auto-enhance]
+    // [leave-fs, close, rot-ccw, rot-cw, auto-enhance, upscale, colorize-restore]
     [
         at(c1, CHIP_GAP),
         at(c2, CHIP_GAP),
         at(c1, y2),
         at(c2, y2),
         at(c0, y2),
+        at(c_up, y2),
+        at(c_col, y2),
     ]
 }
 
-/// Everything the four buttons cover — a click in here is a button, never a
+/// Everything the floating buttons cover — a click in here is a button, never a
 /// click on the photo underneath it.
 fn chips_rect(area: egui::Rect) -> egui::Rect {
     let r = chip_rects(area);
-    r[0].union(r[4]).union(r[3])
+    r[0].union(r[6]).union(r[3])
 }
 
 const IMAGE_EXTS: &[&str] = &[
@@ -208,6 +212,8 @@ struct AnimData {
 enum DialogResult {
     Open(Option<PathBuf>),
     SaveAs(Option<PathBuf>),
+    UpscaleSaveAs(Option<PathBuf>, Option<u8>),
+    ColorRestoreSaveAs(Option<PathBuf>, Option<u8>),
 }
 
 enum BgResult {
@@ -217,6 +223,16 @@ enum BgResult {
         baked: Arc<DynamicImage>,
         overwrote: bool,
         res: Result<(), String>,
+    },
+    Upscaled {
+        src: Option<PathBuf>,
+        target: PathBuf,
+        res: Result<(u32, u32), String>,
+    },
+    ColorRestored {
+        src: Option<PathBuf>,
+        target: PathBuf,
+        res: Result<(crate::colorize::ColorClassification, u8, u32, u32), String>,
     },
     Deleted {
         path: PathBuf,
@@ -286,6 +302,8 @@ pub struct App {
     bg_ops: usize,
     bg_tx: Sender<BgResult>,
     bg_rx: Receiver<BgResult>,
+    upscaling: Option<PathBuf>,
+    color_restoring: Option<PathBuf>,
     clipboard_img: Option<Arc<DynamicImage>>,
     last_title: String,
     last_ctx: Option<egui::Context>, // stashed each update for retexture()
@@ -361,6 +379,8 @@ impl App {
             bg_ops: 0,
             bg_tx,
             bg_rx,
+            upscaling: None,
+            color_restoring: None,
             clipboard_img: None,
             last_title: String::from("picoSun2"),
             last_ctx: None,
@@ -789,7 +809,16 @@ impl App {
             match res {
                 DialogResult::Open(Some(p)) => self.open(&p.to_string_lossy()),
                 DialogResult::SaveAs(Some(target)) => self.save_to_explicit_target(&target),
-                DialogResult::Open(None) | DialogResult::SaveAs(None) => {}
+                DialogResult::UpscaleSaveAs(Some(target), requested_scale) => {
+                    self.start_upscale_to_explicit_target(&target, requested_scale);
+                }
+                DialogResult::ColorRestoreSaveAs(Some(target), requested_scale) => {
+                    self.start_color_restore_to_explicit_target(&target, requested_scale);
+                }
+                DialogResult::Open(None)
+                | DialogResult::SaveAs(None)
+                | DialogResult::UpscaleSaveAs(None, _)
+                | DialogResult::ColorRestoreSaveAs(None, _) => {}
             }
         }
         while let Ok(res) = self.bg_rx.try_recv() {
@@ -831,6 +860,63 @@ impl App {
                         self.error = Some(format!("save failed: {e}"));
                     }
                 },
+                BgResult::Upscaled { src, target, res } => {
+                    self.upscaling = None;
+                    match res {
+                        Ok((w, h)) => {
+                            let fname = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                            let same_cur = match (&src, self.current()) {
+                                (Some(s), Some(c)) => s.as_path() == c,
+                                (None, None) => self.clipboard_img.is_some(),
+                                _ => false,
+                            };
+                            if same_cur {
+                                self.open(&target.to_string_lossy());
+                            } else if let Some(cur) = self.current().map(|p| p.to_path_buf()) {
+                                let canon_target = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+                                if canon_target.parent() == cur.parent() {
+                                    self.rescan(&cur);
+                                }
+                            }
+                            self.set_toast(format!("Saved {fname} ({w}×{h})"));
+                        }
+                        Err(e) => {
+                            p2trace(&format!("upscale failed: {e}"));
+                            self.error = Some(format!("Upscale failed: {e}"));
+                        }
+                    }
+                }
+                BgResult::ColorRestored { src, target, res } => {
+                    self.color_restoring = None;
+                    match res {
+                        Ok((cls, _scale, w, h)) => {
+                            let fname = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                            let same_cur = match (&src, self.current()) {
+                                (Some(s), Some(c)) => s.as_path() == c,
+                                (None, None) => self.clipboard_img.is_some(),
+                                _ => false,
+                            };
+                            if same_cur {
+                                self.open(&target.to_string_lossy());
+                            } else if let Some(cur) = self.current().map(|p| p.to_path_buf()) {
+                                let canon_target = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+                                if canon_target.parent() == cur.parent() {
+                                    self.rescan(&cur);
+                                }
+                            }
+                            let label = if cls.needs_colorize() {
+                                "Colorized & enhanced"
+                            } else {
+                                "Enhanced (already color)"
+                            };
+                            self.set_toast(format!("{label}: {fname} ({w}×{h})"));
+                        }
+                        Err(e) => {
+                            p2trace(&format!("color-restore failed: {e}"));
+                            self.error = Some(format!("Colorize & enhance failed: {e}"));
+                        }
+                    }
+                }
                 BgResult::Deleted { path, name, res } => match res {
                     Ok(_) => {
                         drop_cache_for(&path);
@@ -2096,6 +2182,270 @@ impl App {
         });
     }
 
+    fn upscale_preview_label(&self, requested_scale: Option<u8>) -> Option<(u8, u32, u32)> {
+        let size = self.tex.as_ref().map(|t| t.size_vec2())?;
+        let (w, h) = (size.x.round().max(1.0) as u32, size.y.round().max(1.0) as u32);
+        let scale = crate::upscale::choose_upscale_factor(w, h, requested_scale).ok()?;
+        Some((scale, w * scale as u32, h * scale as u32))
+    }
+
+    fn upscale_current(&mut self, requested_scale: Option<u8>) {
+        if self.upscaling.is_some() || self.color_restoring.is_some() {
+            self.set_toast("Processing already in progress…");
+            return;
+        }
+        if self.clipboard_img.is_some() {
+            if self.dialog_open || self.tex.is_none() {
+                return;
+            }
+            self.dialog_open = true;
+            let tx = self.dialog_tx.clone();
+            std::thread::spawn(move || {
+                let res = win32::save_file_dialog(Path::new("clipboard_upscaled.png"));
+                let _ = tx.send(DialogResult::UpscaleSaveAs(res, requested_scale));
+            });
+            return;
+        }
+        let Some((maybe_src_path, img)) = self.current_master_cached_or_fast() else {
+            return;
+        };
+        let Some(src_path) = maybe_src_path else {
+            return;
+        };
+        let has_alpha = img.color().has_alpha();
+        let target = crate::upscale::unique_upscale_target(&src_path, has_alpha);
+        let fmt = crate::upscale::upscale_output_format(&src_path, has_alpha);
+        self.spawn_upscale_job(Some(src_path), img, target, fmt, requested_scale);
+    }
+
+    fn start_upscale_to_explicit_target(&mut self, target: &Path, requested_scale: Option<u8>) {
+        if self.upscaling.is_some() || self.color_restoring.is_some() {
+            self.set_toast("Processing already in progress…");
+            return;
+        }
+        let Some((maybe_src_path, img)) = self.current_master_cached_or_fast() else {
+            return;
+        };
+        let has_alpha = img.color().has_alpha();
+        let fmt = crate::upscale::upscale_output_format(target, has_alpha);
+        self.spawn_upscale_job(maybe_src_path, img, target.to_path_buf(), fmt, requested_scale);
+    }
+
+    fn color_restore_current(&mut self, requested_scale: Option<u8>) {
+        if self.upscaling.is_some() || self.color_restoring.is_some() {
+            self.set_toast("Processing already in progress…");
+            return;
+        }
+        if self.clipboard_img.is_some() {
+            if self.dialog_open || self.tex.is_none() {
+                return;
+            }
+            self.dialog_open = true;
+            let tx = self.dialog_tx.clone();
+            std::thread::spawn(move || {
+                let res = win32::save_file_dialog(Path::new("clipboard_colorized.png"));
+                let _ = tx.send(DialogResult::ColorRestoreSaveAs(res, requested_scale));
+            });
+            return;
+        }
+        let Some((maybe_src_path, img)) = self.current_master_cached_or_fast() else {
+            return;
+        };
+        let Some(src_path) = maybe_src_path else {
+            return;
+        };
+        let baked_probe = if self.edits() {
+            Some(Arc::new(bake_image(&img, self.rot, self.flipped, self.enh)))
+        } else {
+            None
+        };
+        let probe_img = baked_probe.as_ref().unwrap_or(&img);
+        let cls = crate::colorize::classify_image_color(probe_img);
+        let has_alpha = probe_img.color().has_alpha();
+        let target = crate::colorize::unique_restore_target(&src_path, has_alpha, cls.needs_colorize());
+        let fmt = crate::upscale::upscale_output_format(&src_path, has_alpha);
+        self.spawn_color_restore_job(
+            Some(src_path),
+            baked_probe.unwrap_or(img),
+            target,
+            fmt,
+            requested_scale,
+            cls,
+            true,
+        );
+    }
+
+    fn start_color_restore_to_explicit_target(&mut self, target: &Path, requested_scale: Option<u8>) {
+        if self.upscaling.is_some() || self.color_restoring.is_some() {
+            self.set_toast("Processing already in progress…");
+            return;
+        }
+        let Some((maybe_src_path, img)) = self.current_master_cached_or_fast() else {
+            return;
+        };
+        let baked_probe = if self.edits() {
+            Some(Arc::new(bake_image(&img, self.rot, self.flipped, self.enh)))
+        } else {
+            None
+        };
+        let probe_img = baked_probe.as_ref().unwrap_or(&img);
+        let cls = crate::colorize::classify_image_color(probe_img);
+        let has_alpha = probe_img.color().has_alpha();
+        let fmt = crate::upscale::upscale_output_format(target, has_alpha);
+        self.spawn_color_restore_job(
+            maybe_src_path,
+            baked_probe.unwrap_or(img),
+            target.to_path_buf(),
+            fmt,
+            requested_scale,
+            cls,
+            true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_color_restore_job(
+        &mut self,
+        maybe_src_path: Option<PathBuf>,
+        img: Arc<DynamicImage>,
+        target: PathBuf,
+        fmt: crate::upscale::UpscaleOutFmt,
+        requested_scale: Option<u8>,
+        cls: crate::colorize::ColorClassification,
+        already_baked: bool,
+    ) {
+        let (Some(up_paths), maybe_col_paths) = crate::colorize::locate_both() else {
+            self.error = Some(
+                "Upscaler binary/model missing (upscaler/upscayl-bin.exe)".to_string(),
+            );
+            return;
+        };
+        if cls.needs_colorize() && maybe_col_paths.is_none() {
+            self.error = Some(
+                "Colorizer files missing (colorizer/onnxruntime.dll & ddcolor-tiny-512-mixed.onnx)"
+                    .to_string(),
+            );
+            return;
+        }
+        let (disp_w, disp_h) = if already_baked || self.rot.is_multiple_of(2) {
+            (img.width(), img.height())
+        } else {
+            (img.height(), img.width())
+        };
+        let scale = match crate::upscale::choose_upscale_factor(disp_w, disp_h, requested_scale) {
+            Ok(s) => s,
+            Err(e) => {
+                self.error = Some(e);
+                return;
+            }
+        };
+        let rot = self.rot;
+        let flipped = self.flipped;
+        let enh = self.enh;
+        let edits = !already_baked && self.edits();
+        let out_w = disp_w * scale as u32;
+        let out_h = disp_h * scale as u32;
+        self.color_restoring = Some(target.clone());
+        self.bg_ops += 1;
+        if cls.needs_colorize() {
+            self.set_toast(format!("Colorizing & enhancing {scale}× ({out_w}×{out_h})…"));
+        } else {
+            self.set_toast(format!("Already color — enhancing {scale}× ({out_w}×{out_h})…"));
+        }
+        let tx = self.bg_tx.clone();
+        let wake = self.last_ctx.clone();
+        std::thread::spawn(move || {
+            let baked = if edits {
+                Arc::new(bake_image(&img, rot, flipped, enh))
+            } else {
+                img
+            };
+            p2trace(&format!(
+                "color-restore ({cls:?}): {}x{} -> {scale}x ({out_w}x{out_h}) -> {}",
+                baked.width(),
+                baked.height(),
+                target.display()
+            ));
+            let res = crate::colorize::run_colorize_or_enhance(
+                &baked,
+                &target,
+                fmt,
+                &up_paths,
+                maybe_col_paths.as_ref(),
+                requested_scale,
+            );
+            let _ = tx.send(BgResult::ColorRestored {
+                src: maybe_src_path,
+                target,
+                res,
+            });
+            if let Some(c) = wake {
+                c.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_upscale_job(
+        &mut self,
+        maybe_src_path: Option<PathBuf>,
+        img: Arc<DynamicImage>,
+        target: PathBuf,
+        fmt: crate::upscale::UpscaleOutFmt,
+        requested_scale: Option<u8>,
+    ) {
+        let Some(paths) = crate::upscale::locate_upscaler() else {
+            self.error = Some(
+                "Upscaler binary/model missing (upscaler/upscayl-bin.exe)".to_string(),
+            );
+            return;
+        };
+        let (disp_w, disp_h) = if self.rot.is_multiple_of(2) {
+            (img.width(), img.height())
+        } else {
+            (img.height(), img.width())
+        };
+        let scale = match crate::upscale::choose_upscale_factor(disp_w, disp_h, requested_scale) {
+            Ok(s) => s,
+            Err(e) => {
+                self.error = Some(e);
+                return;
+            }
+        };
+        let rot = self.rot;
+        let flipped = self.flipped;
+        let enh = self.enh;
+        let edits = self.edits();
+        let out_w = disp_w * scale as u32;
+        let out_h = disp_h * scale as u32;
+        self.upscaling = Some(target.clone());
+        self.bg_ops += 1;
+        self.set_toast(format!("Upscaling {scale}× ({out_w}×{out_h})…"));
+        let tx = self.bg_tx.clone();
+        let wake = self.last_ctx.clone();
+        std::thread::spawn(move || {
+            let baked = if edits {
+                Arc::new(bake_image(&img, rot, flipped, enh))
+            } else {
+                img
+            };
+            p2trace(&format!(
+                "upscale: {}x{} -> {scale}x ({out_w}x{out_h}) -> {}",
+                baked.width(),
+                baked.height(),
+                target.display()
+            ));
+            let res = crate::upscale::run_upscale(&baked, &target, scale, fmt, &paths);
+            let _ = tx.send(BgResult::Upscaled {
+                src: maybe_src_path,
+                target,
+                res,
+            });
+            if let Some(c) = wake {
+                c.request_repaint();
+            }
+        });
+    }
+
     /// Resize the master in place (factor <1 shrinks), save, refresh cache.
     fn resize_master(&mut self, factor: f32) {
         let Some(path) = self.current().map(|p| p.to_path_buf()) else { return };
@@ -2601,6 +2951,16 @@ impl eframe::App for App {
                 p2trace(&format!("key E -> enh={}", self.enh));
                 self.retexture();
             }
+            if ctx.input(|i| i.key_pressed(egui::Key::U) && !i.modifiers.ctrl) {
+                let req = if ctx.input(|i| i.modifiers.shift) { Some(4) } else { None };
+                p2trace(&format!("key U -> upscale req={req:?}"));
+                self.upscale_current(req);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::C) && !i.modifiers.ctrl) {
+                let req = if ctx.input(|i| i.modifiers.shift) { Some(4) } else { None };
+                p2trace(&format!("key C -> color-restore req={req:?}"));
+                self.color_restore_current(req);
+            }
             if ctx.input(|i| i.key_pressed(egui::Key::Num0) && !i.modifiers.ctrl) {
                 self.set_mode(ZoomMode::Fit);
             }
@@ -2887,6 +3247,28 @@ impl eframe::App for App {
                             self.enh = !self.enh;
                             self.retexture();
                         });
+                        if self.upscaling.is_some() || self.color_restoring.is_some() {
+                            let busy = if self.color_restoring.is_some() {
+                                "Colorizing & enhancing…"
+                            } else {
+                                "Upscaling…"
+                            };
+                            ui.add_enabled(false, egui::Button::new(busy));
+                        } else if let Some((s, ow, oh)) = self.upscale_preview_label(None) {
+                            let col_label = format!("Colorize & Enhance {s}\u{00d7} ({ow}\u{00d7}{oh})\tC");
+                            item!(col_label, self.color_restore_current(None));
+                            let up_label = format!("Upscale {s}\u{00d7} ({ow}\u{00d7}{oh})\tU");
+                            item!(up_label, self.upscale_current(None));
+                            if s != 4 {
+                                if let Some((4, ow4, oh4)) = self.upscale_preview_label(Some(4)) {
+                                    let up4_label = format!("Upscale 4\u{00d7} ({ow4}\u{00d7}{oh4})\tShift+U");
+                                    item!(up4_label, self.upscale_current(Some(4)));
+                                }
+                            }
+                        } else {
+                            item!("Colorize & Enhance\tC", self.color_restore_current(None));
+                            item!("Upscale\tU", self.upscale_current(None));
+                        }
                         item!("Color picker\tK", self.pick_mode = !self.pick_mode);
                         ui.separator();
                         item!("Copy image\tCtrl+C", self.copy_image_to_clipboard());
@@ -3377,6 +3759,84 @@ impl App {
                         egui::Stroke::NONE,
                     ));
                 }
+                // upscale: nested small frame expanding toward top-right 4-point sparkle
+                6 => {
+                    let x0 = c.x - 6.8;
+                    let y0 = c.y - 6.8;
+                    let x1 = c.x + 6.8;
+                    let y1 = c.y + 6.8;
+                    // Small inner square at bottom-left
+                    p.rect_stroke(
+                        egui::Rect::from_min_max(
+                            egui::pos2(x0, c.y + 0.8),
+                            egui::pos2(c.x - 0.8, y1),
+                        ),
+                        1.0,
+                        s,
+                        egui::StrokeKind::Middle,
+                    );
+                    // Outer L-brackets (top-left & bottom-right) framing the expanded scale
+                    p.line_segment([egui::pos2(x0, c.y - 2.0), egui::pos2(x0, y0)], s);
+                    p.line_segment([egui::pos2(x0, y0), egui::pos2(c.x - 0.5, y0)], s);
+                    p.line_segment([egui::pos2(c.x + 2.0, y1), egui::pos2(x1, y1)], s);
+                    p.line_segment([egui::pos2(x1, y1), egui::pos2(x1, c.y + 0.5)], s);
+                    // Crisp 4-point AI sparkle star at top-right
+                    let sc = egui::pos2(c.x + 3.4, c.y - 3.4);
+                    let pts: Vec<egui::Pos2> = (0..8)
+                        .map(|i| {
+                            let a = i as f32 * std::f32::consts::FRAC_PI_4
+                                - std::f32::consts::FRAC_PI_2;
+                            let rad = if i % 2 == 0 { 4.8 } else { 1.5 };
+                            egui::pos2(sc.x + rad * a.cos(), sc.y + rad * a.sin())
+                        })
+                        .collect();
+                    p.add(egui::Shape::convex_polygon(
+                        pts,
+                        egui::Color32::WHITE,
+                        egui::Stroke::NONE,
+                    ));
+                }
+                // colorize & enhance: split circle (left monochrome white arc + divider,
+                // right vivid 3-segment coral/gold/sky color arc + crisp white core dot)
+                7 => {
+                    let rad = 6.5_f32;
+                    let draw_arc = |a0: f32, a1: f32, stroke: egui::Stroke| {
+                        let n = 12usize;
+                        let pts: Vec<egui::Pos2> = (0..=n)
+                            .map(|i| {
+                                let a = a0 + (a1 - a0) * (i as f32 / n as f32);
+                                egui::pos2(c.x + rad * a.cos(), c.y + rad * a.sin())
+                            })
+                            .collect();
+                        p.add(egui::Shape::line(pts, stroke));
+                    };
+                    let pi = std::f32::consts::PI;
+                    // Left semicircle (pi/2 .. 3pi/2) in crisp white + vertical divider hairline
+                    draw_arc(pi * 0.5, pi * 1.5, s);
+                    p.line_segment(
+                        [egui::pos2(c.x, c.y - rad + 0.6), egui::pos2(c.x, c.y + rad - 0.6)],
+                        egui::Stroke::new(1.3_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 175)),
+                    );
+                    // Right semicircle (-pi/2 .. +pi/2) split into Coral, Warm Gold, Sky Blue
+                    let col_w = 2.0_f32;
+                    draw_arc(
+                        -pi * 0.5,
+                        -pi / 6.0,
+                        egui::Stroke::new(col_w, egui::Color32::from_rgb(255, 118, 102)),
+                    );
+                    draw_arc(
+                        -pi / 6.0,
+                        pi / 6.0,
+                        egui::Stroke::new(col_w, egui::Color32::from_rgb(250, 204, 88)),
+                    );
+                    draw_arc(
+                        pi / 6.0,
+                        pi * 0.5,
+                        egui::Stroke::new(col_w, egui::Color32::from_rgb(96, 182, 255)),
+                    );
+                    // Small white core dot bridging B&W to color
+                    p.circle_filled(c, 1.9, egui::Color32::WHITE);
+                }
                 // sun: auto-enhance toggle
                 _ => {
                     p.circle_stroke(c, 3.1, s);
@@ -3445,6 +3905,37 @@ impl App {
             self.enh = !self.enh;
             p2trace(&format!("chip enhance -> enh={}", self.enh));
             self.retexture();
+        }
+        let up_tip = if self.upscaling.is_some() {
+            "Upscaling…".to_string()
+        } else if let Some((s, ow, oh)) = self.upscale_preview_label(None) {
+            format!("Upscale {s}\u{00d7} ({ow}\u{00d7}{oh}) \u{2014} U")
+        } else {
+            "Upscale (U)".to_string()
+        };
+        if chip(ui, 6, cr[5], false, self.upscaling.is_some())
+            .on_hover_text(up_tip)
+            .clicked()
+        {
+            p2trace("chip upscale clicked");
+            self.upscale_current(None);
+        }
+        let col_tip = if self.color_restoring.is_some() {
+            "Colorizing & enhancing…".to_string()
+        } else if let Some((s, ow, oh)) = self.upscale_preview_label(None) {
+            format!(
+                "Auto Colorize + Enhance {s}\u{00d7} ({ow}\u{00d7}{oh}) \u{2014} C\n\
+                 B&W/sepia photos are colorized & upscaled; color photos are enhanced only"
+            )
+        } else {
+            "Auto Colorize + Enhance (C)".to_string()
+        };
+        if chip(ui, 7, cr[6], false, self.color_restoring.is_some())
+            .on_hover_text(col_tip)
+            .clicked()
+        {
+            p2trace("chip color-restore clicked");
+            self.color_restore_current(None);
         }
 
         // info bar above the strip
@@ -4842,5 +5333,22 @@ mod upgrade_tests {
         assert_eq!(half.r(), 50);
         assert_eq!(half.g(), 100);
         assert_eq!(half.b(), 25);
+    }
+
+    #[test]
+    fn chip_rects_places_upscale_left_of_auto_enhance_and_colorize_left_of_upscale() {
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let cr = chip_rects(area);
+        let auto_enhance = cr[4];
+        let upscale = cr[5];
+        let colorize = cr[6];
+        assert_eq!(upscale.top(), auto_enhance.top());
+        assert_eq!(colorize.top(), upscale.top());
+        assert!((upscale.right() + CHIP_GAP - auto_enhance.left()).abs() < 0.01);
+        assert!((colorize.right() + CHIP_GAP - upscale.left()).abs() < 0.01);
+        let bounds = chips_rect(area);
+        for r in cr {
+            assert!(bounds.contains_rect(r), "chip {r:?} outside chips_rect {bounds:?}");
+        }
     }
 }

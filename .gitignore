@@ -1,11 +1,13 @@
 /target
 testdata/*.arw
 .p2cache/
+**/.p2cache/
 
 # build artifacts that don't belong in the repo
 *.log
 *.tmp
 
-# only the current installer belongs in the repo — keep the tracked one
-# out of the ignore rules, or git stops tracking updates to it
+# release binaries & >100MB AI weights live in GitHub Releases (over GitHub's 100MB git file limit)
+installer/*.exe
+colorizer/*.onnx
 
