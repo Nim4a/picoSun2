@@ -24,12 +24,15 @@ jobs:
         run: |
           # .cargo/config.toml pins Z:\hermes\... paths for the local workstation;
           # override them on GitHub Actions using the runner's actual rustup/mingw dirs.
-          $sysroot = (rustc --print sysroot).Trim()
-          $mingwLib = (Get-Command gcc).Source | Split-Path | Split-Path | Join-Path -ChildPath "x86_64-w64-mingw32/lib"
+          $sysroot = (rustc --print sysroot).Trim() -replace '\\','/'
+          $mingwLib = ((Get-Command gcc).Source | Split-Path | Split-Path | Join-Path -ChildPath "x86_64-w64-mingw32/lib") -replace '\\','/'
           @(
             "[build]"
-            "linker = `"rust-lld`""
-            "rustflags = [`"-C`", `"link-arg=-L$($sysroot -replace '\\','/')/lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained`", `"-C`", `"link-arg=-L$($mingwLib -replace '\\','/')`"]"
+            "rustflags = ["
+            "    `"-C`", `"linker=rust-lld`","
+            "    `"-C`", `"link-arg=-L$sysroot/lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained`","
+            "    `"-C`", `"link-arg=-L$mingwLib`","
+            "]"
           ) | Set-Content ".cargo/config.toml" -Encoding UTF8
 
       - name: Fetch DDColor ONNX weights
