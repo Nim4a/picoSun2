@@ -1,6 +1,6 @@
 # picoSun2
 
-A fast, minimal photo viewer for Windows. Built with Rust and egui.
+A fast, minimal, offline AI-powered photo viewer for Windows. Built with Rust and egui.
 
 [English](#picosun2) · [فارسی](#picosun2-فارسی)
 
@@ -14,6 +14,12 @@ A fast, minimal photo viewer for Windows. Built with Rust and egui.
 - Per-folder cache in a hidden `.p2cache/` folder — cold reload drops from 8.9s to 0.5s
 - No 71MB RGBA copy per upload, no 53MB clone per rotate/save
 - Master texture LRU-4 instead of 8 — 285MB of VRAM instead of 570MB
+
+**Offline AI Restoration & Upscaling (100% local, zero Python/cloud)**
+- **Auto Colorize + Quality Restore (`C` / `Shift+C` / split-circle chip):** Automatically classifies monochrome, JPEG-noisy B&W, sepia, and single-tint photos vs. already-colored images (`3×3` block opponent-PCA + circular hue spread).
+  - Monochrome/sepia photos are upscaled cleanly on GPU first, then colorized locally via `DDColor` (`ddcolor-tiny-512-mixed.onnx` + `onnxruntime.dll` C ABI + separable L-guided chroma upsampling), saving `<name>_colorized.<ext>` right beside the original.
+  - Full-color photos (including selective color) skip re-colorization and are upscaled/enhanced only (`<name>_enhanced.<ext>`) without altering their natural colors.
+- **AI Upscale (`U` / `Shift+U` / top-right chip):** Runs `upscayl-bin.exe` with the `4xLSDIRCompactC3` Vulkan model (`4×` for `≤960 px`, `2×` for larger photos, `Shift+U` forces `4×`, up to `16384 px`), saving `<name>_upscaled.<ext>` beside the original with zero UI blocking and no console window.
 
 **Filmstrip**
 - Bottom strip shows all photos in the folder
@@ -121,7 +127,7 @@ MIT
 
 ## picoSun2 (فارسی)
 
-نمایشگر عکس سریع و مینیمال برای ویندوز. با Rust و egui ساخته شده.
+نمایشگر عکس سریع، مینیمال و مجهز به هوش مصنوعی آفلاین برای ویندوز. با Rust و egui ساخته شده.
 
 ![picoSun2](screenshot.png)
 
@@ -133,6 +139,12 @@ MIT
 - کش هر فولدر در فولدر پنهان `.p2cache/` — لود مجدد از ۸.۹ ثانیه به ۰.۵ ثانیه
 - بدون کپی ۷۱ مگابایتی RGBA در هر آپلود، بدون کلون ۵۳ مگابایتی در چرخش/ذخیره
 - LRU-4 برای تکسچر اصلی به‌جای ۸ — ۲۸۵ مگابایت VRAM به‌جای ۵۷۰ مگابایت
+
+**ترمیم، رنگ‌آمیزی و افزایش کیفیت آفلاین (۱۰۰٪ لوکال، بدون نیاز به پایتون یا اینترنت)**
+- **رنگ‌آمیزی و افزایش کیفیت خودکار (`C` / `Shift+C` / دکمه دو‌نیمه رنگی):** به‌طور خودکار تشخیص می‌دهد عکس سیاه‌وسفید/سپیا/تک‌فام است یا رنگی:
+  - اگر سیاه‌وسفید یا سپیا باشد، ابتدا روی GPU باکیفیت و بزرگ‌نمایی می‌شود و سپس به‌صورت محلی با مدل `DDColor` (`ddcolor-tiny-512-mixed.onnx` و `onnxruntime.dll`) و فیلتر هدایت‌شده لبه رنگ‌آمیزی می‌شود (`<name>_colorized.<ext>`).
+  - اگر عکس از قبل رنگی باشد، رنگ‌های طبیعی آن دست‌نخورده می‌ماند و صرفاً کیفیت و وضوحش افزایش می‌یابد (`<name>_enhanced.<ext>`).
+- **بزرگ‌نمایی هوشمند (`U` / `Shift+U` / دکمه Upscale):** اجرای محلی `upscayl-bin.exe` با مدل Vulkan `4xLSDIRCompactC3` (۴× برای عکس‌های کوچک و ۲× برای بزرگ‌تر، یا `Shift+U` برای ۴× تا سقف `16384 px`) و ذخیره کنار فایل اصلی (`<name>_upscaled.<ext>`) بدون افت کیفیت یا قفل شدن رابط کاربری.
 
 **نوار پایین (فیلم‌استریپ)**
 - نوار پایین همهٔ عکس‌های فولدر را نشان می‌دهد
@@ -223,6 +235,8 @@ MIT
 ```
 cargo build --release
 ```
+
+برای بخش رنگ‌آمیزی خودکار، فایل مدل `ddcolor-tiny-512-mixed.onnx` باید داخل `colorizer/` باشد (در نصاب و بسته پرتابل به‌طور کامل همراه برنامه هست؛ برای بیلد سورس از `https://huggingface.co/irhamtri/ddcolor-onnx/resolve/main/ddcolor-tiny-512-mixed.onnx` دریافت کنید).
 
 نصب‌کننده نیاز به NSIS دارد:
 
