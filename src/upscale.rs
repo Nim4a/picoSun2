@@ -572,6 +572,10 @@ mod tests {
         let Some(paths) = locate_upscaler() else {
             return;
         };
+        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            // Hosted CI runners lack a Vulkan GPU (`Invalid GPU Device`), so skip GPU e2e there.
+            return;
+        }
         let dir = std::env::temp_dir().join("p2_upscale_e2e_test یونیکد");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

@@ -4481,6 +4481,9 @@ mod decode_tests {
     #[test]
     fn decode_pic1() {
         let p = std::path::Path::new(r"Z:\hermes\picasa-photo-viewer\testpics\pic1.jpg");
+        if !p.exists() {
+            return;
+        }
         let img = read_image(p).expect("decode failed");
         println!("dims: {}x{}", img.width(), img.height());
         let rgba = img.to_rgba8();
@@ -4629,6 +4632,9 @@ mod decode_tests {
     #[test]
     fn decode_timing_pic1() {
         let p = std::path::Path::new(r"Z:\hermes\picasa-photo-viewer\testpics\pic1.jpg");
+        if !p.exists() {
+            return;
+        }
         let t0 = std::time::Instant::now();
         let img = read_image(p).expect("decode failed");
         let t1 = std::time::Instant::now();

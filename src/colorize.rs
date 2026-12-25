@@ -1119,6 +1119,18 @@ mod tests {
         let (Some(up), Some(col)) = locate_both() else {
             return;
         };
+        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            // Hosted CI runners lack a Vulkan GPU (`Invalid GPU Device`), so skip GPU e2e there;
+            // still exercise DDColor CPU ONNX inference directly below.
+            let bw = DynamicImage::ImageRgb8(ImageBuffer::from_fn(48, 32, |x, y| {
+                let v = ((x * 4 + y * 5) % 240) as u8;
+                Rgb([v, v, v])
+            }));
+            let colorized = colorize_image(&bw, &col)
+                .expect("ddcolor CPU inference works in CI");
+            assert_eq!((colorized.width(), colorized.height()), (48, 32));
+            return;
+        }
         let dir = std::env::temp_dir().join("p2_col_restore_e2e_یونیکد");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
