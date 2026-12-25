@@ -19,6 +19,19 @@ jobs:
       - name: Install mingw-w64
         run: choco install mingw -y
 
+      - name: Configure GNU linker paths for CI
+        shell: pwsh
+        run: |
+          # .cargo/config.toml pins Z:\hermes\... paths for the local workstation;
+          # override them on GitHub Actions using the runner's actual rustup/mingw dirs.
+          $sysroot = (rustc --print sysroot).Trim()
+          $mingwLib = (Get-Command gcc).Source | Split-Path | Split-Path | Join-Path -ChildPath "x86_64-w64-mingw32/lib"
+          @(
+            "[build]"
+            "linker = `"rust-lld`""
+            "rustflags = [`"-C`", `"link-arg=-L$($sysroot -replace '\\','/')/lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained`", `"-C`", `"link-arg=-L$($mingwLib -replace '\\','/')`"]"
+          ) | Set-Content ".cargo/config.toml" -Encoding UTF8
+
       - name: Fetch DDColor ONNX weights
         shell: pwsh
         run: |
