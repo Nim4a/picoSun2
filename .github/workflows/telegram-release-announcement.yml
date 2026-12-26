@@ -2,6 +2,12 @@ name: Persian Telegram release announcement
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      test_confirmation:
+        description: 'Type SEND_TEST to authorize one public test post'
+        type: string
+        required: true
 permissions:
   contents: read
 jobs:
