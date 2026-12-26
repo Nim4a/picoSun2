@@ -2,6 +2,7 @@ name: Persian Telegram release announcement
 on:
   release:
     types: [published]
+permissions:
   contents: read
 jobs:
   announce:
@@ -25,7 +26,7 @@ jobs:
           short=repo.split('/',1)[1]
           name=os.environ.get('RELEASE_NAME') or os.environ['RELEASE_TAG']
           body=(os.environ.get('RELEASE_BODY') or '').strip()
-          if len(body)>1400: body=body[:1397].rsplit(' ',1)[0]+'…'
+          if len(body)>500: body=body[:497].rsplit(' ',1)[0]+'…'
           overviews={
             'picoSun2':'picoSun2 یه مرورگر سبک عکس برای ویندوزه؛ عکس‌ها رو سریع باز می‌کنه و ابزارهای ویرایش و بهبود تصویر رو هم دم دست می‌ذاره.',
             'NIHUB-Native':'NIHUB Native یه میزبان سبک و بومی برای ۲۸ ویجت دسکتاپ ویندوزه؛ از ساعت و تقویم تا مانیتور سیستم و ابزارهای روزمره، بدون WebView2 و Electron.',
